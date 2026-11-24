@@ -7,6 +7,7 @@ const CONFIG = {
   // Replace with your deployed Google Apps Script Web App URL:
   API_URL: 'https://script.google.com/macros/s/AKfycbwuhV1WDETx0R8-MMFaBiXjEkdDCq_jsGH49ALedQuhP6ALcibfC4i9-g6hCMHdCcWu/exec',
   POLL_INTERVAL_MS: 3500, // 3.5s polling (shares GAS 3s cache cleanly)
+  STORAGE_KEY: 'sdms_last_selection',
 
   // Dynamic squarish tile sizing parameters (in pixels)
   TILE_MAX_SIZE: 215,
@@ -30,6 +31,7 @@ const STATE = {
   recentNewIds: new Set(),
   knownActiveBuses: new Set(),
   recentNewBuses: new Set(),
+  hasLoadedInitialData: false,
   hasInitializedMonitorTracking: false,
   soundEnabled: true,
   audioCtx: null,
@@ -45,15 +47,30 @@ document.addEventListener('DOMContentLoaded', () => {
   bindHeaderEvents();
   setupResizeObservers();
 
+  // Unlock Web Audio on first user interaction when start screen is auto-skipped
+  ['pointerdown', 'keydown'].forEach((evt) => {
+    document.addEventListener(evt, unlockAudioContext, { once: true });
+  });
+
+  const savedSelection = loadLastSelection();
   const apiUrl = String(CONFIG.API_URL || '').trim();
+
   if (!apiUrl || apiUrl === 'YOUR_GOOGLE_APPS_SCRIPT_WEB_APP_URL') {
     STATE.isDemoMode = true;
     showStatusBanner('Demo Mode Active — Paste your Google Apps Script Web App URL into app.js (CONFIG.API_URL) for live Google Sheets sync.');
     loadDemoData();
-    renderAll();
+    if (savedSelection) {
+      openMonitorView(savedSelection.filterType, savedSelection.filterValue, savedSelection.displayTitle);
+    } else {
+      renderAll();
+    }
   } else {
-    // Render the 7 grade panels and 'Whole Grade' buttons immediately while fetching live data
-    renderAll();
+    // Open directly to the last-selected class/grade if available, or render the start screen while fetching live data
+    if (savedSelection) {
+      openMonitorView(savedSelection.filterType, savedSelection.filterValue, savedSelection.displayTitle);
+    } else {
+      renderAll();
+    }
     fetchLatestState();
   }
 
@@ -174,6 +191,7 @@ function applyServerState(data) {
   STATE.students = Array.isArray(data.students) ? data.students : [];
   STATE.activeBuses = Array.isArray(data.activeBuses) ? data.activeBuses : [];
   STATE.mruBuses = Array.isArray(data.mruBuses) ? data.mruBuses : [];
+  STATE.hasLoadedInitialData = true;
   renderAll();
 }
 
@@ -341,8 +359,39 @@ function renderStartScreen() {
   });
 }
 
+function saveLastSelection(filterType, filterValue, displayTitle) {
+  try {
+    localStorage.setItem(
+      CONFIG.STORAGE_KEY,
+      JSON.stringify({ filterType, filterValue, displayTitle })
+    );
+  } catch (e) {}
+}
+
+function loadLastSelection() {
+  try {
+    const raw = localStorage.getItem(CONFIG.STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      (parsed.filterType === 'class' || parsed.filterType === 'grade') &&
+      typeof parsed.filterValue === 'string' &&
+      parsed.filterValue.trim() !== ''
+    ) {
+      return {
+        filterType: parsed.filterType,
+        filterValue: parsed.filterValue,
+        displayTitle: typeof parsed.displayTitle === 'string' ? parsed.displayTitle : parsed.filterValue
+      };
+    }
+  } catch (e) {}
+  return null;
+}
+
 function openMonitorView(filterType, filterValue, displayTitle) {
   unlockAudioContext();
+  saveLastSelection(filterType, filterValue, displayTitle);
 
   STATE.view = 'monitor';
   STATE.filterType = filterType;
@@ -395,7 +444,9 @@ function renderMonitorScreen() {
 
   const currentBusSet = new Set(STATE.activeBuses);
 
-  if (!STATE.hasInitializedMonitorTracking) {
+  if (!STATE.hasLoadedInitialData) {
+    // Wait until initial backend fetch completes before seeding tracking sets
+  } else if (!STATE.hasInitializedMonitorTracking) {
     STATE.knownVisibleIds = currentVisibleIds;
     STATE.knownActiveBuses = currentBusSet;
     STATE.hasInitializedMonitorTracking = true;
@@ -762,4 +813,6 @@ function loadDemoData() {
     { rowIndex: 12, first: 'Mia', last: 'Baker', classInfo: 'Clark - 4201', status: 'Needed at Valet', grade: '4', time: isoAgo(320), mode: '81', location: 'On the Way' },
     { rowIndex: 13, first: 'Leo', last: 'Smith', classInfo: 'Scott - 4310', status: 'Needed at Pick Up Door', grade: '5', time: isoAgo(185), mode: '77', location: 'On the Way' }
   ];
+
+  STATE.hasLoadedInitialData = true;
 }
