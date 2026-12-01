@@ -26,10 +26,12 @@ const STATE = {
   filterValue: '',
   students: [],
   activeBuses: [],
+  busStatuses: {},
   mruBuses: [],
   knownVisibleIds: new Set(),
   recentNewIds: new Set(),
   knownActiveBuses: new Set(),
+  knownBusStatuses: {},
   recentNewBuses: new Set(),
   hasLoadedInitialData: false,
   hasInitializedMonitorTracking: false,
@@ -109,6 +111,7 @@ function bindHeaderEvents() {
     STATE.knownVisibleIds.clear();
     STATE.recentNewIds.clear();
     STATE.knownActiveBuses.clear();
+    STATE.knownBusStatuses = {};
     STATE.recentNewBuses.clear();
 
     document.getElementById('btn-back-start').classList.add('hidden');
@@ -190,6 +193,7 @@ async function fetchLatestState() {
 function applyServerState(data) {
   STATE.students = Array.isArray(data.students) ? data.students : [];
   STATE.activeBuses = Array.isArray(data.activeBuses) ? data.activeBuses : [];
+  STATE.busStatuses = (data.busStatuses && typeof data.busStatuses === 'object') ? data.busStatuses : {};
   STATE.mruBuses = Array.isArray(data.mruBuses) ? data.mruBuses : [];
   STATE.hasLoadedInitialData = true;
   renderAll();
@@ -400,6 +404,7 @@ function openMonitorView(filterType, filterValue, displayTitle) {
   STATE.knownVisibleIds.clear();
   STATE.recentNewIds.clear();
   STATE.knownActiveBuses.clear();
+  STATE.knownBusStatuses = {};
   STATE.recentNewBuses.clear();
 
   document.getElementById('btn-back-start').classList.remove('hidden');
@@ -418,6 +423,11 @@ function openMonitorView(filterType, filterValue, displayTitle) {
 /* ==========================================================================
    SCREEN 2: THREE-PANEL MONITOR (BUSES, NEEDED AT VALET, NEEDED AT PICK UP DOOR)
    ========================================================================== */
+function isBusLoadingNow(busName) {
+  const status = String((STATE.busStatuses && STATE.busStatuses[busName]) || '').trim().toLowerCase();
+  return status === 'loading now';
+}
+
 function renderMonitorScreen() {
   const matchingStudents = STATE.students.filter((st) => {
     if (STATE.filterType === 'grade') {
@@ -437,18 +447,23 @@ function renderMonitorScreen() {
     .filter((st) => st.status === 'Needed at Pick Up Door')
     .sort(compareStudentsByLastThenFirst);
 
-  // Track newly appeared student tiles AND newly added buses
+  // Track newly appeared student tiles, newly added buses, and buses switching to 'Loading Now'
   const currentVisibleIds = new Set();
   valetStudents.forEach((s) => currentVisibleIds.add(s.rowIndex));
   pickupStudents.forEach((s) => currentVisibleIds.add(s.rowIndex));
 
   const currentBusSet = new Set(STATE.activeBuses);
+  const currentBusStatuses = {};
+  STATE.activeBuses.forEach((busStr) => {
+    currentBusStatuses[busStr] = isBusLoadingNow(busStr) ? 'Loading Now' : 'On Deck';
+  });
 
   if (!STATE.hasLoadedInitialData) {
     // Wait until initial backend fetch completes before seeding tracking sets
   } else if (!STATE.hasInitializedMonitorTracking) {
     STATE.knownVisibleIds = currentVisibleIds;
     STATE.knownActiveBuses = currentBusSet;
+    STATE.knownBusStatuses = currentBusStatuses;
     STATE.hasInitializedMonitorTracking = true;
   } else {
     let shouldChime = false;
@@ -464,7 +479,12 @@ function renderMonitorScreen() {
     });
 
     currentBusSet.forEach((busStr) => {
-      if (!STATE.knownActiveBuses.has(busStr)) {
+      const isNewBus = !STATE.knownActiveBuses.has(busStr);
+      const justStartedLoading =
+        currentBusStatuses[busStr] === 'Loading Now' &&
+        STATE.knownBusStatuses[busStr] !== 'Loading Now';
+
+      if (isNewBus || justStartedLoading) {
         shouldChime = true;
         STATE.recentNewBuses.add(busStr);
         setTimeout(() => {
@@ -475,6 +495,7 @@ function renderMonitorScreen() {
 
     STATE.knownVisibleIds = currentVisibleIds;
     STATE.knownActiveBuses = currentBusSet;
+    STATE.knownBusStatuses = currentBusStatuses;
 
     if (shouldChime) {
       playPleasantNotificationChime();
@@ -493,7 +514,7 @@ function renderMonitorScreen() {
 
 function updateBusesPanelWidth() {
   const panelEl = document.getElementById('panel-buses');
-  const candidateStrings = STATE.mruBuses.length > 0 ? STATE.mruBuses : STATE.activeBuses;
+  const candidateStrings = [...STATE.mruBuses, ...STATE.activeBuses];
 
   const canvas = updateBusesPanelWidth._canvas || (updateBusesPanelWidth._canvas = document.createElement('canvas'));
   const ctx = canvas.getContext('2d');
@@ -506,7 +527,7 @@ function updateBusesPanelWidth() {
   });
 
   const horizontalChrome = 54;
-  const computedPanelWidth = Math.max(150, Math.ceil(maxTextWidth + horizontalChrome));
+  const computedPanelWidth = Math.max(160, Math.ceil(maxTextWidth + horizontalChrome));
   panelEl.style.width = `${computedPanelWidth}px`;
 }
 
@@ -523,8 +544,26 @@ function renderCalledBusesPanel() {
   STATE.activeBuses.forEach((busText) => {
     const pill = document.createElement('div');
     const isNewBus = STATE.recentNewBuses.has(busText);
-    pill.className = `bus-pill ${isNewBus ? 'bus-new-pulse' : ''}`.trim();
-    pill.textContent = busText;
+    const isLoading = isBusLoadingNow(busText);
+
+    pill.className = [
+      'bus-pill',
+      isLoading ? 'bus-loading' : '',
+      isNewBus ? 'bus-new-pulse' : ''
+    ].filter(Boolean).join(' ');
+
+    const nameEl = document.createElement('div');
+    nameEl.className = 'bus-pill-name';
+    nameEl.textContent = busText;
+    pill.appendChild(nameEl);
+
+    if (isLoading) {
+      const statusEl = document.createElement('div');
+      statusEl.className = 'bus-status-badge';
+      statusEl.textContent = 'Loading Now';
+      pill.appendChild(statusEl);
+    }
+
     listEl.appendChild(pill);
   });
 }
@@ -788,6 +827,11 @@ function loadDemoData() {
   const isoAgo = (sec) => new Date(now - sec * 1000).toISOString();
 
   STATE.activeBuses = ['74-GYM', '81-CAFE', '77-SPANISH/O204'];
+  STATE.busStatuses = {
+    '74-GYM': 'Loading Now',
+    '81-CAFE': 'On Deck',
+    '77-SPANISH/O204': 'On Deck'
+  };
   STATE.mruBuses = [
     '74-GYM',
     '81-CAFE',
