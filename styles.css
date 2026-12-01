@@ -503,6 +503,10 @@ html, body {
 }
 
 .bus-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
   background: #f8fafc;
   border: 1.5px solid #cbd5e1;
   border-left: 5px solid var(--navy);
@@ -513,10 +517,41 @@ html, body {
   color: var(--navy);
   white-space: nowrap;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+}
+
+.bus-pill-name {
+  line-height: 1.15;
+}
+
+/* Highlighted state when 'Buses' Column C is 'Loading Now' */
+.bus-pill.bus-loading {
+  background: #dcfce7;
+  border-color: #16a34a;
+  border-left: 5px solid #15803d;
+  color: #14532d;
+  box-shadow: 0 2px 6px rgba(22, 163, 74, 0.2);
+}
+
+.bus-status-badge {
+  display: inline-block;
+  background: #15803d;
+  color: #ffffff;
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 2px 8px;
+  border-radius: 999px;
+  line-height: 1.25;
 }
 
 .bus-pill.bus-new-pulse {
   animation: busAppearPulse 1.6s ease-out;
+}
+
+.bus-pill.bus-loading.bus-new-pulse {
+  animation: busLoadingPulse 1.6s ease-out;
 }
 
 @keyframes busAppearPulse {
@@ -529,6 +564,21 @@ html, body {
     background-color: #f8fafc;
     border-color: #cbd5e1;
     transform: scale(1);
+  }
+}
+
+@keyframes busLoadingPulse {
+  0% {
+    background-color: #86efac;
+    border-color: #15803d;
+    transform: scale(0.96);
+    box-shadow: 0 0 0 6px rgba(22, 163, 74, 0.35);
+  }
+  100% {
+    background-color: #dcfce7;
+    border-color: #16a34a;
+    transform: scale(1);
+    box-shadow: 0 2px 6px rgba(22, 163, 74, 0.2);
   }
 }
 
