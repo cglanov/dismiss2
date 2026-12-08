@@ -726,13 +726,13 @@ html, body {
   color: #b91c1c;
 }
 
-/* Bottom section of tile: Exclusive Checkboxes (Bus, Aftercare, On the Way) */
+/* Bottom section of tile: Exclusive Checkboxes (Bus, Aftercare, On the Way, Absent) */
 .tile-checkboxes {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 3px 4px;
+  gap: 2px 4px;
   padding-top: 6px;
   border-top: 1px solid rgba(15, 23, 42, 0.08);
   margin-top: 4px;
@@ -775,4 +775,8 @@ html, body {
 
 .loc-option.checked-onway {
   color: #0f172a;
+}
+
+.loc-option.checked-absent {
+  color: #dc2626;
 }
