@@ -672,7 +672,8 @@ function createStudentTileElement(student) {
   const options = [
     { value: 'Bus', label: 'Bus', checkedClass: 'checked-bus' },
     { value: 'Aftercare', label: 'Aftercare', checkedClass: 'checked-aftercare' },
-    { value: 'On the Way', label: 'On the Way', checkedClass: 'checked-onway' }
+    { value: 'On the Way', label: 'On the Way', checkedClass: 'checked-onway' },
+    { value: 'Absent', label: 'Absent', checkedClass: 'checked-absent' }
   ];
 
   options.forEach((opt) => {
