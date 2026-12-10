@@ -6,7 +6,7 @@
 const CONFIG = {
   // Replace with your deployed Google Apps Script Web App URL:
   API_URL: 'https://script.google.com/macros/s/AKfycbwuhV1WDETx0R8-MMFaBiXjEkdDCq_jsGH49ALedQuhP6ALcibfC4i9-g6hCMHdCcWu/exec',
-  POLL_INTERVAL_MS: 3500, // 3.5s polling (shares GAS 3s cache cleanly)
+  POLL_INTERVAL_MS: 7000, // 7s polling (+ up to 1.5s jitter; shares GAS 6s cache cleanly)
   STORAGE_KEY: 'sdms_last_selection',
 
   // Dynamic squarish tile sizing parameters (in pixels)
@@ -38,6 +38,7 @@ const STATE = {
   soundEnabled: true,
   audioCtx: null,
   inFlightWrites: 0,
+  isFetchingState: false,
   retryQueue: [],
   isDemoMode: false
 };
@@ -76,12 +77,8 @@ document.addEventListener('DOMContentLoaded', () => {
     fetchLatestState();
   }
 
-  // Poll backend every 3.5 seconds
-  setInterval(() => {
-    if (STATE.isDemoMode) return;
-    flushRetryQueue();
-    fetchLatestState();
-  }, CONFIG.POLL_INTERVAL_MS);
+  // Chained polling loop with random jitter to prevent request pile-ups and synchronized spikes
+  scheduleNextPoll();
 
   // Refresh whole-minute counters every 5 seconds
   setInterval(() => {
@@ -90,6 +87,17 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }, 5000);
 });
+
+async function scheduleNextPoll() {
+  const jitter = Math.floor(Math.random() * 1500);
+  setTimeout(async () => {
+    if (!STATE.isDemoMode) {
+      await flushRetryQueue();
+      await fetchLatestState();
+    }
+    scheduleNextPoll();
+  }, CONFIG.POLL_INTERVAL_MS + jitter);
+}
 
 function showStatusBanner(message) {
   const banner = document.getElementById('demo-banner');
@@ -162,10 +170,10 @@ function setupResizeObservers() {
    BACKEND API SYNC & LOCATION WRITES
    ========================================================================== */
 async function fetchLatestState() {
-  if (STATE.inFlightWrites > 0 || STATE.retryQueue.length > 0) {
+  if (STATE.isFetchingState || STATE.inFlightWrites > 0) {
     return;
   }
-
+  STATE.isFetchingState = true;
   try {
     const url = `${CONFIG.API_URL}?client=classroom&action=state&t=${Date.now()}`;
     const res = await fetch(url, { method: 'GET' });
@@ -185,8 +193,10 @@ async function fetchLatestState() {
       updateSyncBadge(false);
     }
   } catch (err) {
-    showStatusBanner('Unable to reach Google Apps Script Web App. Verify CONFIG.API_URL and confirm Web App access is set to "Anyone".');
+    showStatusBanner('Temporary sync delay — retrying automatically...');
     updateSyncBadge(false);
+  } finally {
+    STATE.isFetchingState = false;
   }
 }
 
@@ -241,8 +251,8 @@ async function sendLocationUpdate(rowIndex, locationValue) {
     const json = await res.json();
     STATE.inFlightWrites = Math.max(0, STATE.inFlightWrites - 1);
 
-    if (json && json.ok && json.data) {
-      if (STATE.inFlightWrites === 0 && STATE.retryQueue.length === 0) {
+    if (json && json.ok) {
+      if (json.data && STATE.inFlightWrites === 0 && STATE.retryQueue.length === 0) {
         applyServerState(json.data);
       }
       updateSyncBadge(true);
