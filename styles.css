@@ -780,3 +780,7 @@ html, body {
 .loc-option.checked-absent {
   color: #dc2626;
 }
+
+.loc-option.checked-safety-patrol {
+  color: #b45309;
+}
