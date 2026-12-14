@@ -679,12 +679,13 @@ function createStudentTileElement(student) {
   const bottomRow = document.createElement('div');
   bottomRow.className = 'tile-checkboxes';
 
-  const options = [
-    { value: 'Bus', label: 'Bus', checkedClass: 'checked-bus' },
-    { value: 'Aftercare', label: 'Aftercare', checkedClass: 'checked-aftercare' },
-    { value: 'On the Way', label: 'On the Way', checkedClass: 'checked-onway' },
-    { value: 'Absent', label: 'Absent', checkedClass: 'checked-absent' }
-  ];
+const options = [
+  { value: 'Bus', label: 'Bus', checkedClass: 'checked-bus' },
+  { value: 'Aftercare', label: 'Aftercare', checkedClass: 'checked-aftercare' },
+  { value: 'On the Way', label: 'On the Way', checkedClass: 'checked-onway' },
+  { value: 'Absent', label: 'Absent', checkedClass: 'checked-absent' },
+  { value: 'Safety Patrol', label: 'Safety Patrol', checkedClass: 'checked-safety-patrol' }
+];
 
   options.forEach((opt) => {
     const isChecked = student.location === opt.value;
