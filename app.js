@@ -1,13 +1,21 @@
 /**
  * School Dismissal Management System (SDMS) — Classroom Monitor Frontend
- * Separate GitHub Pages Repository; connects to shared Google Apps Script Web App (Code.gs).
+ * Connects directly to Firebase Realtime Database for sub-second live updates.
  */
 
+const FIREBASE_CONFIG = {
+  apiKey: "AIzaSyAD7OJEAZjcLBhAi0CNtQyIVfSK1j1zM0Q",
+  authDomain: "dismissal-bd37a.firebaseapp.com",
+  databaseURL: "https://dismissal-bd37a-default-rtdb.firebaseio.com",
+  projectId: "dismissal-bd37a",
+  storageBucket: "dismissal-bd37a.firebasestorage.app",
+  messagingSenderId: "80521146789",
+  appId: "1:80521146789:web:0e69562af974816a0c384c"
+};
+
 const CONFIG = {
-  // Replace with your deployed Google Apps Script Web App URL:
-  API_URL: 'https://script.google.com/macros/s/AKfycbwuhV1WDETx0R8-MMFaBiXjEkdDCq_jsGH49ALedQuhP6ALcibfC4i9-g6hCMHdCcWu/exec',
-  POLL_INTERVAL_MS: 7000, // 7s polling (+ up to 1.5s jitter; shares GAS 6s cache cleanly)
   STORAGE_KEY: 'sdms_last_selection',
+  DEFAULT_ALERT_THRESHOLD_SECONDS: 600,
 
   // Dynamic squarish tile sizing parameters (in pixels)
   TILE_MAX_SIZE: 215,
@@ -28,6 +36,7 @@ const STATE = {
   activeBuses: [],
   busStatuses: {},
   mruBuses: [],
+  alertThresholdSeconds: CONFIG.DEFAULT_ALERT_THRESHOLD_SECONDS,
   knownVisibleIds: new Set(),
   recentNewIds: new Set(),
   knownActiveBuses: new Set(),
@@ -35,16 +44,16 @@ const STATE = {
   recentNewBuses: new Set(),
   hasLoadedInitialData: false,
   hasInitializedMonitorTracking: false,
+  isFirebaseConnected: false,
+  listenersAttached: false,
   soundEnabled: true,
-  audioCtx: null,
-  inFlightWrites: 0,
-  isFetchingState: false,
-  retryQueue: [],
-  isDemoMode: false
+  audioCtx: null
 };
 
+let db = null;
+
 /* ==========================================================================
-   INITIALIZATION & POLLING LOOP
+   INITIALIZATION & FIREBASE REALTIME LISTENERS
    ========================================================================== */
 document.addEventListener('DOMContentLoaded', () => {
   bindHeaderEvents();
@@ -56,29 +65,13 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   const savedSelection = loadLastSelection();
-  const apiUrl = String(CONFIG.API_URL || '').trim();
-
-  if (!apiUrl || apiUrl === 'YOUR_GOOGLE_APPS_SCRIPT_WEB_APP_URL') {
-    STATE.isDemoMode = true;
-    showStatusBanner('Demo Mode Active — Paste your Google Apps Script Web App URL into app.js (CONFIG.API_URL) for live Google Sheets sync.');
-    loadDemoData();
-    if (savedSelection) {
-      openMonitorView(savedSelection.filterType, savedSelection.filterValue, savedSelection.displayTitle);
-    } else {
-      renderAll();
-    }
+  if (savedSelection) {
+    openMonitorView(savedSelection.filterType, savedSelection.filterValue, savedSelection.displayTitle);
   } else {
-    // Open directly to the last-selected class/grade if available, or render the start screen while fetching live data
-    if (savedSelection) {
-      openMonitorView(savedSelection.filterType, savedSelection.filterValue, savedSelection.displayTitle);
-    } else {
-      renderAll();
-    }
-    fetchLatestState();
+    renderAll();
   }
 
-  // Chained polling loop with random jitter to prevent request pile-ups and synchronized spikes
-  scheduleNextPoll();
+  initFirebaseRealtime();
 
   // Refresh whole-minute counters every 5 seconds
   setInterval(() => {
@@ -88,15 +81,176 @@ document.addEventListener('DOMContentLoaded', () => {
   }, 5000);
 });
 
-async function scheduleNextPoll() {
-  const jitter = Math.floor(Math.random() * 1500);
-  setTimeout(async () => {
-    if (!STATE.isDemoMode) {
-      await flushRetryQueue();
-      await fetchLatestState();
+function initFirebaseRealtime() {
+  try {
+    if (!firebase.apps.length) {
+      firebase.initializeApp(FIREBASE_CONFIG);
     }
-    scheduleNextPoll();
-  }, CONFIG.POLL_INTERVAL_MS + jitter);
+    db = firebase.database();
+
+    firebase.auth().onAuthStateChanged((user) => {
+      if (user && !STATE.listenersAttached) {
+        STATE.listenersAttached = true;
+        attachDatabaseListeners();
+      }
+    });
+
+    firebase.auth().signInAnonymously().catch((err) => {
+      console.error('Firebase Anonymous Auth error:', err);
+      showStatusBanner('Authentication notice: Enable Anonymous sign-in in Firebase Console > Authentication > Sign-in method.');
+      updateSyncBadge(false);
+    });
+  } catch (err) {
+    console.error('Firebase initialization error:', err);
+    showStatusBanner('Firebase connection error — please refresh the page.');
+    updateSyncBadge(false);
+  }
+}
+
+function attachDatabaseListeners() {
+  // 1. Live WebSocket connection status monitor
+  db.ref('.info/connected').on('value', (snap) => {
+    STATE.isFirebaseConnected = Boolean(snap.val());
+    if (STATE.isFirebaseConnected) {
+      hideStatusBanner();
+      updateSyncBadge(true);
+    } else {
+      updateSyncBadge(false);
+    }
+  });
+
+  // 2. Alert threshold configuration listener
+  db.ref('config/alertThresholdSeconds').on('value', (snap) => {
+    const val = Number(snap.val());
+    if (!isNaN(val) && val > 0) {
+      STATE.alertThresholdSeconds = val;
+      if (STATE.view === 'monitor') {
+        updateWholeMinuteBadges();
+      }
+    }
+  });
+
+  // 3. Students roster & live status listener
+  db.ref('students').on(
+    'value',
+    (snap) => {
+      const rawMap = snap.val();
+      const parsedStudents = [];
+
+      if (rawMap && typeof rawMap === 'object') {
+        Object.keys(rawMap).forEach((key) => {
+          const item = rawMap[key];
+          if (!item || typeof item !== 'object') return;
+
+          const first = String(item.first || '').trim();
+          const last = String(item.last || '').trim();
+          if (!first && !last) return;
+
+          const rowIndex = Number(item.rowIndex) || Number(String(key).replace(/^r_/, '')) || 0;
+          if (!rowIndex) return;
+
+          parsedStudents.push({
+            rowIndex: rowIndex,
+            first: first,
+            last: last,
+            classInfo: String(item.classInfo || '').trim(),
+            status: String(item.status || 'waiting').trim() || 'waiting',
+            grade: String(item.grade || '').trim(),
+            time: item.time || 0,
+            mode: String(item.mode || '').trim(),
+            location: String(item.location || '').trim()
+          });
+        });
+      }
+
+      STATE.students = parsedStudents;
+      STATE.hasLoadedInitialData = true;
+      hideStatusBanner();
+      updateSyncBadge(STATE.isFirebaseConnected);
+      renderAll();
+    },
+    (err) => {
+      console.error('Firebase /students listener error:', err);
+      showStatusBanner('Temporary sync delay — reconnecting automatically...');
+      updateSyncBadge(false);
+    }
+  );
+
+  // 4. Active buses & status ('On Deck' / 'Loading Now') listener
+  db.ref('buses/active').on(
+    'value',
+    (snap) => {
+      const rawActive = snap.val();
+      const busEntries = [];
+
+      if (rawActive && typeof rawActive === 'object') {
+        Object.keys(rawActive).forEach((key) => {
+          const entry = rawActive[key];
+          if (!entry || typeof entry !== 'object') return;
+          const name = String(entry.name || decodeBusKey(key)).trim();
+          if (!name) return;
+
+          busEntries.push({
+            name: name,
+            status: String(entry.status || 'On Deck').trim() || 'On Deck',
+            order: typeof entry.order === 'number' ? entry.order : 9999
+          });
+        });
+      }
+
+      busEntries.sort((a, b) => a.order - b.order);
+
+      const nextActiveBuses = [];
+      const nextBusStatuses = {};
+      busEntries.forEach((b) => {
+        nextActiveBuses.push(b.name);
+        nextBusStatuses[b.name] = b.status;
+      });
+
+      STATE.activeBuses = nextActiveBuses;
+      STATE.busStatuses = nextBusStatuses;
+
+      if (STATE.view === 'monitor') {
+        renderMonitorScreen();
+      }
+    },
+    (err) => {
+      console.error('Firebase /buses/active listener error:', err);
+    }
+  );
+
+  // 5. Most Recently Used (MRU) buses listener (drives left panel dynamic width)
+  db.ref('buses/mru').on(
+    'value',
+    (snap) => {
+      const rawMru = snap.val();
+      let list = [];
+      if (Array.isArray(rawMru)) {
+        list = rawMru;
+      } else if (rawMru && typeof rawMru === 'object') {
+        list = Object.values(rawMru);
+      }
+
+      STATE.mruBuses = list
+        .map((s) => String(s || '').trim())
+        .filter(Boolean);
+
+      if (STATE.view === 'monitor') {
+        updateBusesPanelWidth();
+      }
+    },
+    (err) => {
+      console.error('Firebase /buses/mru listener error:', err);
+    }
+  );
+}
+
+function decodeBusKey(key) {
+  try {
+    return decodeURIComponent(String(key || '').replace(/%2E/gi, '.'));
+  } catch (e) {
+    return String(key || '');
+  }
 }
 
 function showStatusBanner(message) {
@@ -107,7 +261,6 @@ function showStatusBanner(message) {
 }
 
 function hideStatusBanner() {
-  if (STATE.isDemoMode) return;
   const banner = document.getElementById('demo-banner');
   if (banner) banner.classList.add('hidden');
 }
@@ -167,110 +320,33 @@ function setupResizeObservers() {
 }
 
 /* ==========================================================================
-   BACKEND API SYNC & LOCATION WRITES
+   SYNC BADGE & FIREBASE LOCATION WRITES
    ========================================================================== */
-async function fetchLatestState() {
-  if (STATE.isFetchingState || STATE.inFlightWrites > 0) {
-    return;
-  }
-  STATE.isFetchingState = true;
-  try {
-    const url = `${CONFIG.API_URL}?client=classroom&action=state&t=${Date.now()}`;
-    const res = await fetch(url, { method: 'GET' });
-    const json = await res.json();
-
-    if (json && json.ok && json.data) {
-      hideStatusBanner();
-      applyServerState(json.data);
-      updateSyncBadge(true);
-    } else {
-      const errMsg = (json && json.error) ? json.error : 'Unknown backend response';
-      if (errMsg.toLowerCase().includes('unauthorized')) {
-        showStatusBanner('Backend Authorization Error: In Google Apps Script, go to Deploy > Manage deployments > Edit > Version: New version > Deploy so the updated Code.gs goes live.');
-      } else {
-        showStatusBanner(`Sync Notice: ${errMsg}`);
-      }
-      updateSyncBadge(false);
-    }
-  } catch (err) {
-    showStatusBanner('Temporary sync delay — retrying automatically...');
-    updateSyncBadge(false);
-  } finally {
-    STATE.isFetchingState = false;
-  }
-}
-
-function applyServerState(data) {
-  STATE.students = Array.isArray(data.students) ? data.students : [];
-  STATE.activeBuses = Array.isArray(data.activeBuses) ? data.activeBuses : [];
-  STATE.busStatuses = (data.busStatuses && typeof data.busStatuses === 'object') ? data.busStatuses : {};
-  STATE.mruBuses = Array.isArray(data.mruBuses) ? data.mruBuses : [];
-  STATE.hasLoadedInitialData = true;
-  renderAll();
-}
-
 function updateSyncBadge(isHealthy) {
   const badge = document.getElementById('sync-badge');
-  if (STATE.isDemoMode) {
-    badge.className = 'sync-badge sync-warn';
-    badge.textContent = 'Demo Mode';
-    return;
-  }
+  if (!badge) return;
 
-  if (STATE.retryQueue.length > 0) {
-    badge.className = 'sync-badge sync-warn';
-    badge.textContent = `Reconnecting (${STATE.retryQueue.length})`;
-  } else if (isHealthy) {
+  if (isHealthy && STATE.hasLoadedInitialData) {
     badge.className = 'sync-badge sync-live';
     badge.textContent = 'Live • Synced';
+  } else if (isHealthy) {
+    badge.className = 'sync-badge sync-warn';
+    badge.textContent = 'Loading...';
   } else {
     badge.className = 'sync-badge sync-warn';
-    badge.textContent = 'Syncing...';
+    badge.textContent = 'Reconnecting...';
   }
 }
 
-async function sendLocationUpdate(rowIndex, locationValue) {
-  if (STATE.isDemoMode) {
-    return;
-  }
+function sendLocationUpdate(rowIndex, locationValue) {
+  if (!db || !rowIndex) return;
 
-  const payload = {
-    client: 'classroom',
-    action: 'updateLocation',
-    rowIndex: rowIndex,
-    location: locationValue
-  };
-
-  STATE.inFlightWrites++;
-  try {
-    const res = await fetch(CONFIG.API_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify(payload)
+  db.ref(`students/r_${rowIndex}/location`)
+    .set(String(locationValue || ''))
+    .catch((err) => {
+      console.error('Failed to update student location:', err);
+      showStatusBanner('Connection hiccup saving checkbox — will sync automatically when reconnected.');
     });
-    const json = await res.json();
-    STATE.inFlightWrites = Math.max(0, STATE.inFlightWrites - 1);
-
-    if (json && json.ok) {
-      if (json.data && STATE.inFlightWrites === 0 && STATE.retryQueue.length === 0) {
-        applyServerState(json.data);
-      }
-      updateSyncBadge(true);
-    } else {
-      throw new Error((json && json.error) || 'Failed to update location');
-    }
-  } catch (err) {
-    STATE.inFlightWrites = Math.max(0, STATE.inFlightWrites - 1);
-    STATE.retryQueue.push(payload);
-    updateSyncBadge(false);
-  }
-}
-
-async function flushRetryQueue() {
-  if (STATE.retryQueue.length === 0 || STATE.inFlightWrites > 0) return;
-  const next = STATE.retryQueue.shift();
-  updateSyncBadge(false);
-  await sendLocationUpdate(next.rowIndex, next.location);
 }
 
 /* ==========================================================================
@@ -328,7 +404,7 @@ function renderStartScreen() {
     if (teachers.length === 0) {
       const note = document.createElement('div');
       note.className = 'no-teachers-note';
-      note.textContent = STATE.students.length === 0 ? 'Loading classes...' : 'No classes listed';
+      note.textContent = !STATE.hasLoadedInitialData ? 'Loading classes...' : 'No classes listed';
       teacherList.appendChild(note);
     } else {
       teachers.forEach((teacher) => {
@@ -469,7 +545,7 @@ function renderMonitorScreen() {
   });
 
   if (!STATE.hasLoadedInitialData) {
-    // Wait until initial backend fetch completes before seeding tracking sets
+    // Wait until initial Firebase snapshot arrives before seeding tracking sets
   } else if (!STATE.hasInitializedMonitorTracking) {
     STATE.knownVisibleIds = currentVisibleIds;
     STATE.knownActiveBuses = currentBusSet;
@@ -671,7 +747,7 @@ function createStudentTileElement(student) {
   const wholeMins = getWholeElapsedMinutes(student.time);
   const minBadge = document.createElement('span');
   minBadge.className = getMinuteBadgeClass(wholeMins);
-  minBadge.dataset.isoTime = student.time || '';
+  minBadge.dataset.startTime = String(student.time || '');
   minBadge.textContent = `${wholeMins}m`;
 
   topRow.append(namesCol, minBadge);
@@ -679,13 +755,13 @@ function createStudentTileElement(student) {
   const bottomRow = document.createElement('div');
   bottomRow.className = 'tile-checkboxes';
 
-const options = [
-  { value: 'Bus', label: 'Bus', checkedClass: 'checked-bus' },
-  { value: 'Aftercare', label: 'Aftercare', checkedClass: 'checked-aftercare' },
-  { value: 'On the Way', label: 'On the Way', checkedClass: 'checked-onway' },
-  { value: 'Absent', label: 'Absent', checkedClass: 'checked-absent' },
-  { value: 'Safety Patrol', label: 'Safety Patrol', checkedClass: 'checked-safety-patrol' }
-];
+  const options = [
+    { value: 'Bus', label: 'Bus', checkedClass: 'checked-bus' },
+    { value: 'Aftercare', label: 'Aftercare', checkedClass: 'checked-aftercare' },
+    { value: 'On the Way', label: 'On the Way', checkedClass: 'checked-onway' },
+    { value: 'Absent', label: 'Absent', checkedClass: 'checked-absent' },
+    { value: 'Safety Patrol', label: 'Safety Patrol', checkedClass: 'checked-safety-patrol' }
+  ];
 
   options.forEach((opt) => {
     const isChecked = student.location === opt.value;
@@ -718,9 +794,20 @@ const options = [
 /* ==========================================================================
    WHOLE-MINUTE COUNTER HELPERS
    ========================================================================== */
-function getTimestampMs(isoString) {
-  if (!isoString) return 0;
-  const str = String(isoString).trim();
+function getTimestampMs(timeInput) {
+  if (!timeInput) return 0;
+  if (typeof timeInput === 'number') {
+    return isFinite(timeInput) && timeInput > 0 ? timeInput : 0;
+  }
+
+  const str = String(timeInput).trim();
+  if (!str || str === '0') return 0;
+
+  if (/^\d+$/.test(str)) {
+    const num = Number(str);
+    return isFinite(num) && num > 0 ? num : 0;
+  }
+
   const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(str)
     ? str.replace(' ', 'T')
     : str;
@@ -744,22 +831,24 @@ function getTimestampMs(isoString) {
   return 0;
 }
 
-function getWholeElapsedMinutes(isoString) {
-  const startMs = getTimestampMs(isoString);
+function getWholeElapsedMinutes(timeInput) {
+  const startMs = getTimestampMs(timeInput);
   if (!startMs) return 0;
   const elapsedSec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
   return Math.floor(elapsedSec / 60);
 }
 
 function getMinuteBadgeClass(wholeMinutes) {
-  if (wholeMinutes >= 10) return 'tile-minutes min-alert';
-  if (wholeMinutes >= 5) return 'tile-minutes min-warn';
+  const alertMins = Math.max(1, Math.round((STATE.alertThresholdSeconds || 600) / 60));
+  const warnMins = Math.max(1, Math.floor(alertMins / 2));
+  if (wholeMinutes >= alertMins) return 'tile-minutes min-alert';
+  if (wholeMinutes >= warnMins) return 'tile-minutes min-warn';
   return 'tile-minutes';
 }
 
 function updateWholeMinuteBadges() {
   document.querySelectorAll('.tile-minutes').forEach((badge) => {
-    const mins = getWholeElapsedMinutes(badge.dataset.isoTime);
+    const mins = getWholeElapsedMinutes(badge.dataset.startTime);
     badge.textContent = `${mins}m`;
     badge.className = getMinuteBadgeClass(mins);
   });
@@ -829,46 +918,4 @@ function compareStudentsByLastThenFirst(a, b) {
   const lastCmp = a.last.localeCompare(b.last, undefined, { sensitivity: 'base' });
   if (lastCmp !== 0) return lastCmp;
   return a.first.localeCompare(b.first, undefined, { sensitivity: 'base' });
-}
-
-/* ==========================================================================
-   DEMO SANDBOX DATA (USED ONLY BEFORE GOOGLE APPS SCRIPT URL IS CONFIGURED)
-   ========================================================================== */
-function loadDemoData() {
-  const now = Date.now();
-  const isoAgo = (sec) => new Date(now - sec * 1000).toISOString();
-
-  STATE.activeBuses = ['74-GYM', '81-CAFE', '77-SPANISH/O204'];
-  STATE.busStatuses = {
-    '74-GYM': 'Loading Now',
-    '81-CAFE': 'On Deck',
-    '77-SPANISH/O204': 'On Deck'
-  };
-  STATE.mruBuses = [
-    '74-GYM',
-    '81-CAFE',
-    '77-SPANISH/O204',
-    '78-DESIGN/RED Maker',
-    'Reign- Valet',
-    '76-CAFE',
-    'AC-pk/k-ART',
-    '82-GYM'
-  ];
-
-  STATE.students = [
-    { rowIndex: 2, first: 'Lucas', last: 'Davis', classInfo: 'Hall - 4101', status: 'Needed at Pick Up Door', grade: 'preK', time: isoAgo(90), mode: '', location: '' },
-    { rowIndex: 3, first: 'Maya', last: 'Brooks', classInfo: 'Grant - 4102', status: 'waiting', grade: 'preK', time: '', mode: '', location: '' },
-    { rowIndex: 4, first: 'Lily', last: 'Allen', classInfo: 'Davis - 4112', status: 'Needed at Valet', grade: 'K', time: isoAgo(135), mode: '', location: '' },
-    { rowIndex: 5, first: 'Owen', last: 'Reed', classInfo: 'Patel - 4114', status: 'waiting', grade: 'K', time: '', mode: '', location: '' },
-    { rowIndex: 6, first: 'Ava', last: 'Miller', classInfo: 'Young - 4110', status: 'Needed at Valet', grade: '1', time: isoAgo(495), mode: '', location: 'Bus' },
-    { rowIndex: 7, first: 'Caleb', last: 'Hayes', classInfo: 'Lopez - 4105', status: 'waiting', grade: '1', time: '', mode: '', location: '' },
-    { rowIndex: 8, first: 'Noah', last: 'Adams', classInfo: 'Miller - 4108', status: 'waiting', grade: '2', time: '', mode: '74', location: '' },
-    { rowIndex: 9, first: 'Ethan', last: 'Carter', classInfo: 'Miller - 4108', status: 'Needed at Valet', grade: '2', time: isoAgo(45), mode: '', location: '' },
-    { rowIndex: 10, first: 'Sofia', last: 'Chen', classInfo: 'White - 4302', status: 'Needed at Pick Up Door', grade: '3', time: isoAgo(255), mode: '', location: 'Aftercare' },
-    { rowIndex: 11, first: 'Jaytzael', last: 'Ortiz P', classInfo: 'King - 4209', status: 'Needed at Pick Up Door', grade: '3', time: isoAgo(620), mode: '', location: '' },
-    { rowIndex: 12, first: 'Mia', last: 'Baker', classInfo: 'Clark - 4201', status: 'Needed at Valet', grade: '4', time: isoAgo(320), mode: '81', location: 'On the Way' },
-    { rowIndex: 13, first: 'Leo', last: 'Smith', classInfo: 'Scott - 4310', status: 'Needed at Pick Up Door', grade: '5', time: isoAgo(185), mode: '77', location: 'On the Way' }
-  ];
-
-  STATE.hasLoadedInitialData = true;
 }
