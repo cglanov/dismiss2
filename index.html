@@ -26,14 +26,12 @@
         <button type="button" id="btn-sound-toggle" class="btn-sound" title="Toggle new-student and new-bus notification chime">
           🔔 Chime On
         </button>
-        <span id="sync-badge" class="sync-badge sync-live">Live • Synced</span>
+        <span id="sync-badge" class="sync-badge sync-warn">Connecting...</span>
       </div>
     </header>
 
-    <!-- Demo Mode Banner (Shown only before CONFIG.API_URL is set) -->
-    <div id="demo-banner" class="demo-banner hidden">
-      Demo Mode Active — Paste your Google Apps Script Web App URL into <code>app.js</code> (<code>CONFIG.API_URL</code>) for live Google Sheets sync.
-    </div>
+    <!-- Status / Reconnection Notice Banner -->
+    <div id="demo-banner" class="demo-banner hidden"></div>
 
     <!-- ===================================================================
          SCREEN 1: 7-PANEL GRADE & TEACHER START SCREEN (preK, K, 1, 2, 3, 4, 5)
@@ -83,6 +81,11 @@
     </main>
 
   </div>
+
+  <!-- Firebase Compat SDKs (App, Anonymous Auth, Realtime Database) -->
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
 
   <script src="app.js"></script>
 </body>
