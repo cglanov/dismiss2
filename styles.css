@@ -145,10 +145,7 @@ html, body {
 }
 
 .sync-badge {
-  font-size: 0.8rem;
-  font-weight: 700;
-  padding: 5px 11px;
-  border-radius: 999px;
+  display: none !important;
 }
 
 .sync-live {
