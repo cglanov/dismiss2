@@ -598,20 +598,48 @@ function renderMonitorScreen() {
 
 function updateBusesPanelWidth() {
   const panelEl = document.getElementById('panel-buses');
-  const candidateStrings = [...STATE.mruBuses, ...STATE.activeBuses];
+  const listEl = document.getElementById('buses-list');
+  if (!panelEl || !listEl) return;
 
+  // 1. Size tile row height & font so 40 tiles (20 rows of 2) fit without scrolling
+  const TARGET_ROWS = 20;
+  const vPadding = 16; // 8px top + 8px bottom
+  const rowGap = 4;    // 4px vertical gap between rows
+  const listHeight = listEl.getBoundingClientRect().height;
+
+  let rowHeight = 38;
+  if (listHeight > 0) {
+    const availableH = listHeight - vPadding - (TARGET_ROWS - 1) * rowGap;
+    rowHeight = Math.max(22, Math.floor(availableH / TARGET_ROWS));
+  }
+
+  const fontPx = Math.max(10.5, Math.min(16, +(rowHeight * 0.37).toFixed(2)));
+  const badgeFontPx = Math.max(8.5, Math.min(11, +(rowHeight * 0.25).toFixed(2)));
+
+  panelEl.style.setProperty('--bus-row-height', `${rowHeight}px`);
+  panelEl.style.setProperty('--bus-font-size', `${fontPx}px`);
+  panelEl.style.setProperty('--bus-badge-size', `${badgeFontPx}px`);
+
+  // 2. Size panel width for 2 columns of the widest bus string + inline badge
+  const candidateStrings = [...STATE.mruBuses, ...STATE.activeBuses];
   const canvas = updateBusesPanelWidth._canvas || (updateBusesPanelWidth._canvas = document.createElement('canvas'));
   const ctx = canvas.getContext('2d');
-  ctx.font = '800 16.32px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+  ctx.font = `800 ${fontPx}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif`;
 
-  let maxTextWidth = 0;
+  let maxTextWidth = 90;
   candidateStrings.forEach((str) => {
     const w = ctx.measureText(String(str || '')).width;
     if (w > maxTextWidth) maxTextWidth = w;
   });
 
-  const horizontalChrome = 54;
-  const computedPanelWidth = Math.max(160, Math.ceil(maxTextWidth + horizontalChrome));
+  ctx.font = `800 ${badgeFontPx}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif`;
+  const badgeWidth = Math.ceil(ctx.measureText('LOADING NOW').width + 18); // pill padding + gap
+
+  const singleTileWidth = Math.ceil(maxTextWidth + badgeWidth + 24);
+  const twoColPanelWidth = singleTileWidth * 2 + 6 + 16 + 3; // col gap + list padding + panel border
+  const maxAllowedWidth = Math.max(340, Math.floor(window.innerWidth * 0.44));
+  const computedPanelWidth = Math.max(320, Math.min(maxAllowedWidth, twoColPanelWidth));
+
   panelEl.style.width = `${computedPanelWidth}px`;
 }
 
