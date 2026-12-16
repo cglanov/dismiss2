@@ -128,21 +128,28 @@ function bindHeaderEvents() {
 }
 
 function setupResizeObservers() {
+  const busesList = document.getElementById('buses-list');
   const valetGrid = document.getElementById('valet-grid');
   const pickupGrid = document.getElementById('pickup-grid');
 
   if (typeof ResizeObserver !== 'undefined') {
-    const ro = new ResizeObserver(() => {
-      if (STATE.view === 'monitor') {
-        applyDynamicTileSizing(valetGrid);
-        applyDynamicTileSizing(pickupGrid);
+    const ro = new ResizeObserver((entries) => {
+      if (STATE.view !== 'monitor') return;
+      for (const entry of entries) {
+        if (entry.target === busesList) {
+          updateBusesPanelWidth();
+        } else {
+          applyDynamicTileSizing(entry.target);
+        }
       }
     });
+    ro.observe(busesList);
     ro.observe(valetGrid);
     ro.observe(pickupGrid);
   } else {
     window.addEventListener('resize', () => {
       if (STATE.view === 'monitor') {
+        updateBusesPanelWidth();
         applyDynamicTileSizing(valetGrid);
         applyDynamicTileSizing(pickupGrid);
       }
