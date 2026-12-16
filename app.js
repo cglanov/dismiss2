@@ -1,5 +1,5 @@
 /**
- * School Dismissal Management System (SDMS) — Classroom & Hallway Receiver
+ * School Dismissal Management System (SDMS) — Classroom Monitor Frontend
  * Hosted on GitHub Pages; connects directly to Firebase Realtime Database.
  */
 
@@ -14,26 +14,37 @@ const FIREBASE_CONFIG = {
 };
 
 const CONFIG = {
-  DEFAULT_ALERT_THRESHOLD_SECONDS: 600, // 10 minutes
-  GRADES_ORDER: ['PreK', 'K', '1', '2', '3', '4', '5'],
-  LOCATION_OPTIONS: ['On the Way', 'Bus', 'Aftercare', 'Absent', 'Safety Patrol'],
-  STORAGE_SELECTION_KEY: 'sdms_last_selection',
-  STORAGE_SOUND_KEY: 'sdms_chime_enabled'
+  STORAGE_KEY: 'sdms_last_selection',
+
+  // Dynamic squarish tile sizing parameters (in pixels)
+  TILE_MAX_SIZE: 215,
+  TILE_MIN_SIZE: 136, // Floor below which tiles stop shrinking & scroll vertically
+  TILE_ASPECT_RATIO: 0.92, // height / width ratio for squarish proportions
+  TILE_GAP: 10,
+  TILE_PADDING: 10
 };
 
+// Exact left-to-right panel order on the Start Screen
+const GRADE_PANELS = ['preK', 'K', '1', '2', '3', '4', '5'];
+
 const STATE = {
-  alertThresholdSeconds: CONFIG.DEFAULT_ALERT_THRESHOLD_SECONDS,
+  view: 'start', // 'start' | 'monitor'
+  filterType: 'grade', // 'grade' | 'class'
+  filterValue: '',
   students: [],
   activeBuses: [],
+  busStatuses: {},
   mruBuses: [],
-  // selection: null | { type: 'class', grade: '3', classInfo: 'Smith - 104' } | { type: 'grade', grade: '3' }
-  selection: null,
-  soundEnabled: true,
-  audioCtx: null,
+  knownVisibleIds: new Set(),
+  recentNewIds: new Set(),
+  knownActiveBuses: new Set(),
+  knownBusStatuses: {},
+  recentNewBuses: new Set(),
   hasLoadedInitialStudents: false,
   hasLoadedInitialBuses: false,
-  knownQueueStudentIds: new Set(),
-  knownBusSignatures: new Set(),
+  hasInitializedMonitorTracking: false,
+  soundEnabled: true,
+  audioCtx: null,
   isFirebaseConnected: false,
   hasEverConnected: false
 };
@@ -41,132 +52,106 @@ const STATE = {
 let db = null;
 
 /* ==========================================================================
-   INITIALIZATION
+   INITIALIZATION & REALTIME LISTENERS
    ========================================================================== */
 document.addEventListener('DOMContentLoaded', () => {
-  loadSavedPreferences();
   bindHeaderEvents();
-  initFirebaseRealtime();
+  setupResizeObservers();
 
-  // Live 1-second timer for wait counters and 10-minute escalation colors
-  setInterval(tickLiveTimers, 1000);
-});
+  // Unlock Web Audio on first user interaction when start screen is auto-skipped
+  ['pointerdown', 'keydown'].forEach((evt) => {
+    document.addEventListener(evt, unlockAudioContext, { once: true });
+  });
 
-function loadSavedPreferences() {
-  try {
-    const savedSound = localStorage.getItem(CONFIG.STORAGE_SOUND_KEY);
-    if (savedSound === 'false') {
-      STATE.soundEnabled = false;
-    }
-
-    const savedSelection = localStorage.getItem(CONFIG.STORAGE_SELECTION_KEY);
-    if (savedSelection) {
-      const parsed = JSON.parse(savedSelection);
-      if (parsed && (parsed.type === 'class' || parsed.type === 'grade')) {
-        STATE.selection = parsed;
-      }
-    }
-  } catch (e) {
-    // Ignore storage access errors
+  const savedSelection = loadLastSelection();
+  if (savedSelection) {
+    openMonitorView(savedSelection.filterType, savedSelection.filterValue, savedSelection.displayTitle);
+  } else {
+    renderAll();
   }
 
-  updateSoundButtonUI();
+  initFirebaseRealtime();
+
+  // Refresh whole-minute counters every 5 seconds
+  setInterval(() => {
+    if (STATE.view === 'monitor') {
+      updateWholeMinuteBadges();
+    }
+  }, 5000);
+});
+
+function showStatusBanner(message) {
+  const banner = document.getElementById('demo-banner');
+  if (!banner) return;
+  banner.textContent = message;
+  banner.classList.remove('hidden');
 }
 
-function saveSelection(selection) {
-  STATE.selection = selection;
-  try {
-    if (selection) {
-      localStorage.setItem(CONFIG.STORAGE_SELECTION_KEY, JSON.stringify(selection));
-    } else {
-      localStorage.removeItem(CONFIG.STORAGE_SELECTION_KEY);
-    }
-  } catch (e) {}
+function hideStatusBanner() {
+  const banner = document.getElementById('demo-banner');
+  if (banner) banner.classList.add('hidden');
 }
 
 function bindHeaderEvents() {
-  const backBtn = document.getElementById('btn-back-start');
-  if (backBtn) {
-    backBtn.addEventListener('click', () => {
-      saveSelection(null);
-      STATE.knownQueueStudentIds.clear();
-      renderView();
-    });
-  }
+  document.getElementById('btn-back-start').addEventListener('click', () => {
+    STATE.view = 'start';
+    STATE.hasInitializedMonitorTracking = false;
+    STATE.knownVisibleIds.clear();
+    STATE.recentNewIds.clear();
+    STATE.knownActiveBuses.clear();
+    STATE.knownBusStatuses = {};
+    STATE.recentNewBuses.clear();
 
-  const soundBtn = document.getElementById('btn-sound-toggle');
-  if (soundBtn) {
-    soundBtn.addEventListener('click', () => {
+    try {
+      localStorage.removeItem(CONFIG.STORAGE_KEY);
+    } catch (e) {}
+
+    document.getElementById('btn-back-start').classList.add('hidden');
+    document.getElementById('header-title').textContent = 'DISMISSAL';
+    document.getElementById('header-subtitle').classList.add('hidden');
+
+    document.getElementById('screen-monitor').classList.add('hidden');
+    document.getElementById('screen-start').classList.remove('hidden');
+    renderStartScreen();
+  });
+
+  document.getElementById('btn-sound-toggle').addEventListener('click', () => {
+    STATE.soundEnabled = !STATE.soundEnabled;
+    const btn = document.getElementById('btn-sound-toggle');
+    btn.textContent = STATE.soundEnabled ? '🔔 Chime On' : '🔇 Muted';
+    btn.classList.toggle('muted', !STATE.soundEnabled);
+    if (STATE.soundEnabled) {
       unlockAudioContext();
-      STATE.soundEnabled = !STATE.soundEnabled;
-      try {
-        localStorage.setItem(CONFIG.STORAGE_SOUND_KEY, String(STATE.soundEnabled));
-      } catch (e) {}
-      updateSoundButtonUI();
-      if (STATE.soundEnabled) {
-        playNotificationChime();
+      playPleasantNotificationChime();
+    }
+  });
+}
+
+function setupResizeObservers() {
+  const valetGrid = document.getElementById('valet-grid');
+  const pickupGrid = document.getElementById('pickup-grid');
+
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => {
+      if (STATE.view === 'monitor') {
+        applyDynamicTileSizing(valetGrid);
+        applyDynamicTileSizing(pickupGrid);
+      }
+    });
+    ro.observe(valetGrid);
+    ro.observe(pickupGrid);
+  } else {
+    window.addEventListener('resize', () => {
+      if (STATE.view === 'monitor') {
+        applyDynamicTileSizing(valetGrid);
+        applyDynamicTileSizing(pickupGrid);
       }
     });
   }
-
-  // Unlock browser Web Audio on first user interaction anywhere on the page
-  document.addEventListener('pointerdown', unlockAudioContext, { once: true });
-}
-
-function updateSoundButtonUI() {
-  const soundBtn = document.getElementById('btn-sound-toggle');
-  if (!soundBtn) return;
-  soundBtn.textContent = STATE.soundEnabled ? '🔔 Chime On' : '🔕 Chime Off';
-  soundBtn.classList.toggle('muted', !STATE.soundEnabled);
 }
 
 /* ==========================================================================
-   WEB AUDIO NOTIFICATION CHIME
-   ========================================================================== */
-function unlockAudioContext() {
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    if (!STATE.audioCtx) {
-      STATE.audioCtx = new AudioCtx();
-    }
-    if (STATE.audioCtx.state === 'suspended') {
-      STATE.audioCtx.resume();
-    }
-  } catch (e) {}
-}
-
-function playNotificationChime() {
-  if (!STATE.soundEnabled) return;
-  try {
-    unlockAudioContext();
-    if (!STATE.audioCtx) return;
-
-    const now = STATE.audioCtx.currentTime;
-    const notes = [587.33, 880]; // D5 -> A5 gentle two-tone chime
-
-    notes.forEach((freq, idx) => {
-      const osc = STATE.audioCtx.createOscillator();
-      const gain = STATE.audioCtx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, now + idx * 0.14);
-
-      gain.gain.setValueAtTime(0.001, now + idx * 0.14);
-      gain.gain.exponentialRampToValueAtTime(0.18, now + idx * 0.14 + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.14 + 0.45);
-
-      osc.connect(gain);
-      gain.connect(STATE.audioCtx.destination);
-      osc.start(now + idx * 0.14);
-      osc.stop(now + idx * 0.14 + 0.48);
-    });
-  } catch (e) {
-    // Browser blocked autoplay before user click
-  }
-}
-
-/* ==========================================================================
-   FIREBASE REALTIME DATABASE CONNECTION & LISTENERS
+   FIREBASE REALTIME DATABASE SYNC & LOCATION WRITES
    ========================================================================== */
 function initFirebaseRealtime() {
   try {
@@ -183,40 +168,31 @@ function initFirebaseRealtime() {
 
     firebase.auth().signInAnonymously().catch((err) => {
       console.error('Firebase Anonymous Auth error:', err);
+      showStatusBanner('Authentication notice: Enable Anonymous sign-in in Firebase Console > Authentication > Sign-in method.');
       updateSyncBadge(false, 'Auth Error');
-      showBanner('Authentication notice: Enable Anonymous sign-in in Firebase Console > Authentication.');
     });
   } catch (err) {
     console.error('Firebase initialization error:', err);
-    updateSyncBadge(false, 'Connection Error');
-    showBanner('Unable to initialize Firebase — please refresh the page.');
+    showStatusBanner('Connection error — please refresh the page.');
+    updateSyncBadge(false, 'Syncing...');
   }
 }
 
 function attachDatabaseListeners() {
-  // 1. Connection status indicator
+  // 1. Live WebSocket connection monitor
   db.ref('.info/connected').on('value', (snap) => {
     const connected = Boolean(snap.val());
     STATE.isFirebaseConnected = connected;
     if (connected) {
       STATE.hasEverConnected = true;
-      hideBanner();
+      hideStatusBanner();
       updateSyncBadge(true, 'Live • Synced');
     } else if (STATE.hasEverConnected) {
       updateSyncBadge(false, 'Reconnecting...');
     }
   });
 
-  // 2. Configurable alert threshold (default 600s)
-  db.ref('config/alertThresholdSeconds').on('value', (snap) => {
-    const val = Number(snap.val());
-    if (!isNaN(val) && val > 0) {
-      STATE.alertThresholdSeconds = val;
-      tickLiveTimers();
-    }
-  });
-
-  // 3. Students roster & live status listener
+  // 2. Students roster & live status listener
   db.ref('students').on(
     'value',
     (snap) => {
@@ -250,20 +226,19 @@ function attachDatabaseListeners() {
       }
 
       STATE.students = parsedStudents;
-      hideBanner();
+      STATE.hasLoadedInitialStudents = true;
+      hideStatusBanner();
       updateSyncBadge(true, 'Live • Synced');
-
-      checkNewStudentsAndNotify();
-      renderView();
+      renderAll();
     },
     (err) => {
       console.error('Firebase /students listener error:', err);
-      updateSyncBadge(false, 'Sync Error');
-      showBanner('Temporary sync delay — reconnecting automatically...');
+      showStatusBanner('Temporary sync delay — retrying automatically...');
+      updateSyncBadge(false, 'Syncing...');
     }
   );
 
-  // 4. Active buses listener
+  // 3. Active buses & status ('On Deck' / 'Loading Now') listener
   db.ref('buses/active').on(
     'value',
     (snap) => {
@@ -279,18 +254,26 @@ function attachDatabaseListeners() {
 
           busEntries.push({
             name: name,
-            status: normalizeBusStatus(entry.status),
+            status: String(entry.status || 'On Deck').trim() || 'On Deck',
             order: typeof entry.order === 'number' ? entry.order : 9999
           });
         });
       }
 
       busEntries.sort((a, b) => a.order - b.order);
-      STATE.activeBuses = busEntries;
 
-      checkNewBusesAndNotify();
-      updateBusesPanelWidth();
-      if (STATE.selection) {
+      const nextActiveBuses = [];
+      const nextBusStatuses = {};
+      busEntries.forEach((b) => {
+        nextActiveBuses.push(b.name);
+        nextBusStatuses[b.name] = b.status;
+      });
+
+      STATE.activeBuses = nextActiveBuses;
+      STATE.busStatuses = nextBusStatuses;
+      STATE.hasLoadedInitialBuses = true;
+
+      if (STATE.view === 'monitor') {
         renderMonitorScreen();
       }
     },
@@ -299,458 +282,27 @@ function attachDatabaseListeners() {
     }
   );
 
-  // 5. MRU buses listener (used to size Called Buses column smoothly)
-  db.ref('buses/mru').on('value', (snap) => {
-    const rawMru = snap.val();
-    let list = [];
-    if (Array.isArray(rawMru)) {
-      list = rawMru;
-    } else if (rawMru && typeof rawMru === 'object') {
-      list = Object.values(rawMru);
-    }
-    STATE.mruBuses = list.map((s) => String(s || '').trim()).filter(Boolean);
-    updateBusesPanelWidth();
-  });
-}
-
-function checkNewStudentsAndNotify() {
-  if (!STATE.selection) {
-    STATE.hasLoadedInitialStudents = true;
-    return;
-  }
-
-  const matchingQueue = getFilteredQueueStudents();
-  const currentIds = new Set(matchingQueue.map((s) => s.rowIndex));
-
-  if (STATE.hasLoadedInitialStudents) {
-    let hasNewStudent = false;
-    currentIds.forEach((id) => {
-      if (!STATE.knownQueueStudentIds.has(id)) {
-        hasNewStudent = true;
+  // 4. Recent (MRU) buses listener for dynamic Called Buses panel width
+  db.ref('buses/mru').on(
+    'value',
+    (snap) => {
+      const rawMru = snap.val();
+      let list = [];
+      if (Array.isArray(rawMru)) {
+        list = rawMru;
+      } else if (rawMru && typeof rawMru === 'object') {
+        list = Object.values(rawMru);
       }
-    });
-    if (hasNewStudent) {
-      playNotificationChime();
-    }
-  }
+      STATE.mruBuses = list.map((s) => String(s || '').trim()).filter(Boolean);
 
-  STATE.knownQueueStudentIds = currentIds;
-  STATE.hasLoadedInitialStudents = true;
-}
-
-function checkNewBusesAndNotify() {
-  const currentSignatures = new Set(
-    STATE.activeBuses.map((b) => `${b.name}::${b.status}`)
-  );
-
-  if (STATE.hasLoadedInitialBuses && STATE.selection) {
-    let shouldChime = false;
-    currentSignatures.forEach((sig) => {
-      if (!STATE.knownBusSignatures.has(sig)) {
-        shouldChime = true;
+      if (STATE.view === 'monitor') {
+        updateBusesPanelWidth();
       }
-    });
-    if (shouldChime) {
-      playNotificationChime();
+    },
+    (err) => {
+      console.error('Firebase /buses/mru listener error:', err);
     }
-  }
-
-  STATE.knownBusSignatures = currentSignatures;
-  STATE.hasLoadedInitialBuses = true;
-}
-
-function updateBusesPanelWidth() {
-  const allNames = [
-    ...STATE.activeBuses.map((b) => b.name),
-    ...STATE.mruBuses
-  ];
-  const longestLen = allNames.reduce((max, str) => Math.max(max, str.length), 10);
-  const clampedCh = Math.max(12, Math.min(26, longestLen + 4));
-  document.documentElement.style.setProperty('--bus-col-ch', `${clampedCh}ch`);
-}
-
-function updateSyncBadge(isLive, label) {
-  const badge = document.getElementById('sync-badge');
-  if (!badge) return;
-  badge.textContent = label;
-  badge.classList.toggle('sync-live', isLive);
-  badge.classList.toggle('sync-warn', !isLive);
-}
-
-function showBanner(msg) {
-  const banner = document.getElementById('demo-banner');
-  if (!banner) return;
-  banner.textContent = msg;
-  banner.classList.remove('hidden');
-}
-
-function hideBanner() {
-  const banner = document.getElementById('demo-banner');
-  if (banner) banner.classList.add('hidden');
-}
-
-/* ==========================================================================
-   VIEW ROUTING & START SCREEN (7 GRADE PANELS)
-   ========================================================================== */
-function renderView() {
-  const startScreen = document.getElementById('screen-start');
-  const monitorScreen = document.getElementById('screen-monitor');
-  const backBtn = document.getElementById('btn-back-start');
-  const titleEl = document.getElementById('header-title');
-  const subtitleEl = document.getElementById('header-subtitle');
-
-  if (!STATE.selection) {
-    startScreen.classList.remove('hidden');
-    monitorScreen.classList.add('hidden');
-    backBtn.classList.add('hidden');
-    titleEl.textContent = 'DISMISSAL';
-    subtitleEl.classList.add('hidden');
-    subtitleEl.textContent = '';
-    renderStartScreen();
-  } else {
-    startScreen.classList.add('hidden');
-    monitorScreen.classList.remove('hidden');
-    backBtn.classList.remove('hidden');
-
-    if (STATE.selection.type === 'grade') {
-      titleEl.textContent = formatGradeTitle(STATE.selection.grade);
-      subtitleEl.textContent = 'All Classes';
-      subtitleEl.classList.remove('hidden');
-    } else {
-      titleEl.textContent = formatTeacherDisplay(STATE.selection.classInfo);
-      subtitleEl.textContent = formatGradeTitle(STATE.selection.grade);
-      subtitleEl.classList.remove('hidden');
-    }
-
-    renderMonitorScreen();
-  }
-}
-
-function renderStartScreen() {
-  const container = document.getElementById('grade-panels-container');
-  if (!container) return;
-  container.innerHTML = '';
-
-  // Group classes by grade across the 7 standard grade panels
-  const gradeBuckets = {};
-  CONFIG.GRADES_ORDER.forEach((g) => {
-    gradeBuckets[g.toLowerCase()] = {
-      label: g,
-      classes: new Set()
-    };
-  });
-
-  STATE.students.forEach((st) => {
-    const rawGrade = String(st.grade || '').trim();
-    if (!rawGrade) return;
-    const key = rawGrade.toLowerCase();
-    if (!gradeBuckets[key]) {
-      gradeBuckets[key] = { label: rawGrade, classes: new Set() };
-    }
-    if (st.classInfo) {
-      gradeBuckets[key].classes.add(st.classInfo);
-    }
-  });
-
-  const orderedKeys = [
-    ...CONFIG.GRADES_ORDER.map((g) => g.toLowerCase()),
-    ...Object.keys(gradeBuckets).filter(
-      (k) => !CONFIG.GRADES_ORDER.some((g) => g.toLowerCase() === k)
-    )
-  ];
-
-  orderedKeys.forEach((gKey) => {
-    const bucket = gradeBuckets[gKey];
-    if (!bucket) return;
-
-    const panel = document.createElement('section');
-    panel.className = 'grade-panel';
-
-    const header = document.createElement('div');
-    header.className = 'grade-panel-header';
-
-    const gradeTitle = document.createElement('h2');
-    gradeTitle.textContent = formatGradeTitle(bucket.label);
-
-    const allGradeBtn = document.createElement('button');
-    allGradeBtn.type = 'button';
-    allGradeBtn.className = 'btn-grade-all';
-    allGradeBtn.textContent = 'All';
-    allGradeBtn.title = `Monitor all ${formatGradeTitle(bucket.label)} students`;
-    allGradeBtn.addEventListener('click', () => {
-      unlockAudioContext();
-      saveSelection({ type: 'grade', grade: bucket.label });
-      STATE.knownQueueStudentIds = new Set(getFilteredQueueStudents().map((s) => s.rowIndex));
-      renderView();
-    });
-
-    header.append(gradeTitle, allGradeBtn);
-    panel.appendChild(header);
-
-    const classList = document.createElement('div');
-    classList.className = 'teacher-list';
-
-    const sortedClasses = Array.from(bucket.classes).sort((a, b) =>
-      a.localeCompare(b, undefined, { sensitivity: 'base' })
-    );
-
-    if (sortedClasses.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'empty-classes';
-      empty.textContent = STATE.students.length === 0 ? 'Loading classes...' : 'No classes';
-      classList.appendChild(empty);
-    } else {
-      sortedClasses.forEach((classInfo) => {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'teacher-btn';
-        btn.textContent = formatTeacherDisplay(classInfo);
-        btn.addEventListener('click', () => {
-          unlockAudioContext();
-          saveSelection({
-            type: 'class',
-            grade: bucket.label,
-            classInfo: classInfo
-          });
-          STATE.knownQueueStudentIds = new Set(getFilteredQueueStudents().map((s) => s.rowIndex));
-          renderView();
-        });
-        classList.appendChild(btn);
-      });
-    }
-
-    panel.appendChild(classList);
-    container.appendChild(panel);
-  });
-}
-
-/* ==========================================================================
-   CLASSROOM DISMISSAL MONITOR SCREEN (BUSES, VALET, PICKUP DOOR)
-   ========================================================================== */
-function matchesSelection(student) {
-  if (!STATE.selection) return false;
-  if (STATE.selection.type === 'grade') {
-    return (
-      String(student.grade || '').trim().toLowerCase() ===
-      String(STATE.selection.grade || '').trim().toLowerCase()
-    );
-  }
-  return (
-    String(student.classInfo || '').trim().toLowerCase() ===
-    String(STATE.selection.classInfo || '').trim().toLowerCase()
   );
-}
-
-function getFilteredQueueStudents() {
-  return STATE.students.filter(
-    (st) =>
-      matchesSelection(st) &&
-      (st.status === 'Needed at Valet' || st.status === 'Needed at Pick Up Door')
-  );
-}
-
-function renderMonitorScreen() {
-  renderBusesPanel();
-  renderStudentQueues();
-}
-
-function renderBusesPanel() {
-  const listEl = document.getElementById('buses-list');
-  const countEl = document.getElementById('count-buses');
-  if (!listEl || !countEl) return;
-
-  countEl.textContent = STATE.activeBuses.length;
-  listEl.innerHTML = '';
-
-  if (STATE.activeBuses.length === 0) {
-    listEl.innerHTML = '<div class="empty-panel">No buses called yet</div>';
-    return;
-  }
-
-  // Check which bus numbers belong to students in this selected classroom/grade
-  const classroomBusModes = new Set(
-    STATE.students
-      .filter((st) => matchesSelection(st) && st.mode)
-      .map((st) => String(st.mode).trim().toLowerCase())
-  );
-
-  STATE.activeBuses.forEach((bus) => {
-    const isLoading = bus.status === 'Loading Now';
-    const busLower = bus.name.toLowerCase();
-    const hasClassRiders = Array.from(classroomBusModes).some(
-      (mode) => mode && (busLower === mode || busLower.startsWith(`${mode}-`) || busLower.startsWith(`${mode} `))
-    );
-
-    const card = document.createElement('div');
-    card.className = [
-      'bus-card',
-      isLoading ? 'loading-now' : 'on-deck',
-      hasClassRiders ? 'has-class-riders' : ''
-    ]
-      .filter(Boolean)
-      .join(' ');
-
-    const nameEl = document.createElement('div');
-    nameEl.className = 'bus-card-name';
-    nameEl.textContent = bus.name;
-
-    const statusEl = document.createElement('div');
-    statusEl.className = `bus-card-status ${isLoading ? 'status-loading' : 'status-deck'}`;
-    statusEl.textContent = bus.status;
-
-    card.append(nameEl, statusEl);
-    listEl.appendChild(card);
-  });
-}
-
-function renderStudentQueues() {
-  const valetGrid = document.getElementById('valet-grid');
-  const pickupGrid = document.getElementById('pickup-grid');
-  const valetCountEl = document.getElementById('count-valet');
-  const pickupCountEl = document.getElementById('count-pickup');
-  if (!valetGrid || !pickupGrid) return;
-
-  const matching = getFilteredQueueStudents();
-
-  const valetStudents = matching
-    .filter((st) => st.status === 'Needed at Valet')
-    .sort(compareByOldestFirst);
-
-  const pickupStudents = matching
-    .filter((st) => st.status === 'Needed at Pick Up Door')
-    .sort(compareByOldestFirst);
-
-  valetCountEl.textContent = valetStudents.length;
-  pickupCountEl.textContent = pickupStudents.length;
-
-  renderQueueGrid(valetGrid, valetStudents, 'No students needed at Valet');
-  renderQueueGrid(pickupGrid, pickupStudents, 'No students needed at Pick Up Door');
-}
-
-function renderQueueGrid(container, students, emptyMessage) {
-  container.innerHTML = '';
-
-  if (students.length === 0) {
-    container.innerHTML = `<div class="empty-panel">${emptyMessage}</div>`;
-    return;
-  }
-
-  const showGrade = STATE.selection && STATE.selection.type === 'grade';
-
-  students.forEach((st) => {
-    const tile = document.createElement('article');
-    tile.className = 'student-tile';
-    tile.dataset.rowIndex = st.rowIndex;
-
-    const secs = getElapsedSeconds(st.time);
-    const alertColor = computeEscalationColor(secs);
-    tile.style.borderLeftColor = alertColor;
-
-    // Top row: Student Name + Live Timer Pill
-    const topRow = document.createElement('div');
-    topRow.className = 'tile-top-row';
-
-    const nameBlock = document.createElement('div');
-    nameBlock.className = 'tile-name-block';
-
-    const nameEl = document.createElement('div');
-    nameEl.className = 'tile-student-name';
-    nameEl.textContent = `${st.first} ${st.last}`;
-    nameBlock.appendChild(nameEl);
-
-    if (showGrade && st.classInfo) {
-      const classSub = document.createElement('div');
-      classSub.className = 'tile-class-sub';
-      classSub.textContent = formatTeacherDisplay(st.classInfo);
-      nameBlock.appendChild(classSub);
-    }
-
-    const timerBadge = document.createElement('span');
-    timerBadge.className = 'tile-timer-badge';
-    timerBadge.style.backgroundColor = alertColor;
-    timerBadge.textContent = formatMMSS(secs);
-
-    topRow.append(nameBlock, timerBadge);
-    tile.appendChild(topRow);
-
-    // Teacher Location / Status Quick-Action Buttons
-    const actionsRow = document.createElement('div');
-    actionsRow.className = 'tile-location-actions';
-
-    const currentLoc = normalizeStudentLocation(st.location);
-
-    CONFIG.LOCATION_OPTIONS.forEach((opt) => {
-      const isSelected = currentLoc === opt;
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `loc-chip ${isSelected ? 'active' : ''}`;
-      btn.dataset.loc = opt;
-      btn.textContent = opt;
-
-      btn.addEventListener('click', () => {
-        const nextLoc = isSelected ? '' : opt;
-        st.location = nextLoc;
-        renderStudentQueues();
-        writeStudentLocation(st.rowIndex, nextLoc);
-      });
-
-      actionsRow.appendChild(btn);
-    });
-
-    tile.appendChild(actionsRow);
-    container.appendChild(tile);
-  });
-}
-
-function writeStudentLocation(rowIndex, locationValue) {
-  if (!db || !rowIndex) return;
-  db.ref(`students/r_${rowIndex}`)
-    .update({ location: String(locationValue || '') })
-    .catch((err) => {
-      console.error('Failed to update student location:', err);
-      showBanner('Connection hiccup updating student status — retrying...');
-    });
-}
-
-/* ==========================================================================
-   HELPERS & LIVE TIMERS
-   ========================================================================== */
-function tickLiveTimers() {
-  if (!STATE.selection) return;
-
-  document.querySelectorAll('.student-tile[data-row-index]').forEach((tile) => {
-    const rowIdx = Number(tile.dataset.rowIndex);
-    const st = STATE.students.find((s) => s.rowIndex === rowIdx);
-    if (!st) return;
-
-    const secs = getElapsedSeconds(st.time);
-    const color = computeEscalationColor(secs);
-    tile.style.borderLeftColor = color;
-
-    const timerEl = tile.querySelector('.tile-timer-badge');
-    if (timerEl) {
-      timerEl.style.backgroundColor = color;
-      timerEl.textContent = formatMMSS(secs);
-    }
-  });
-}
-
-function normalizeBusStatus(rawStatus) {
-  const val = String(rawStatus || '').trim();
-  if (!val) return 'On Deck';
-  if (val.toLowerCase() === 'loading now') return 'Loading Now';
-  if (val.toLowerCase() === 'on deck') return 'On Deck';
-  return val;
-}
-
-function normalizeStudentLocation(rawLocation) {
-  const val = String(rawLocation || '').trim().toLowerCase();
-  if (val === 'on the way') return 'On the Way';
-  if (val === 'bus') return 'Bus';
-  if (val === 'aftercare') return 'Aftercare';
-  if (val === 'absent') return 'Absent';
-  if (val === 'safety patrol') return 'Safety Patrol';
-  return '';
 }
 
 function decodeBusKey(key) {
@@ -761,89 +313,598 @@ function decodeBusKey(key) {
   }
 }
 
-function formatGradeTitle(grade) {
-  const g = String(grade || '').trim();
-  if (!g) return 'Classes';
-  if (g.toLowerCase() === 'prek') return 'PreK';
-  if (g.toLowerCase() === 'k') return 'Kindergarten';
-  return `Grade ${g}`;
+function updateSyncBadge(isHealthy, customText) {
+  const badge = document.getElementById('sync-badge');
+  if (!badge) return;
+
+  if (isHealthy) {
+    badge.className = 'sync-badge sync-live';
+    badge.textContent = customText || 'Live • Synced';
+  } else {
+    badge.className = 'sync-badge sync-warn';
+    badge.textContent = customText || 'Syncing...';
+  }
 }
 
-function formatTeacherDisplay(classInfo) {
-  const parts = String(classInfo || '').split(' - ');
-  return parts[0] ? parts[0].trim() : String(classInfo || '').trim();
+function sendLocationUpdate(rowIndex, locationValue) {
+  if (!db || !rowIndex) return;
+
+  db.ref(`students/r_${rowIndex}`)
+    .update({ location: String(locationValue || '') })
+    .catch((err) => {
+      console.error('Firebase location update failed:', err);
+      showStatusBanner('Temporary sync delay — retrying automatically...');
+      updateSyncBadge(false, 'Syncing...');
+    });
 }
 
-function compareByOldestFirst(a, b) {
-  const tA = getTimestampMs(a.time);
-  const tB = getTimestampMs(b.time);
-  if (tA !== tB) return tA - tB;
-  return a.last.localeCompare(b.last, undefined, { sensitivity: 'base' });
+/* ==========================================================================
+   SCREEN 1: 7-PANEL START SCREEN (preK, K, 1, 2, 3, 4, 5)
+   ========================================================================== */
+function extractClassPrefix(classInfo) {
+  const raw = String(classInfo || '').trim();
+  if (!raw) return '';
+  const sepIdx = raw.indexOf(' - ');
+  return (sepIdx !== -1 ? raw.slice(0, sepIdx) : raw).trim();
 }
 
-function computeEscalationColor(elapsedSeconds) {
-  const threshold = Math.max(1, STATE.alertThresholdSeconds);
-  const t = Math.max(0, Math.min(1, elapsedSeconds / threshold));
+function getTeachersForGrade(grade) {
+  const teacherSet = new Set();
+  const targetGrade = String(grade).trim().toLowerCase();
 
-  const stops = [
-    { pos: 0.0, rgb: [22, 163, 74] },
-    { pos: 0.4, rgb: [234, 179, 8] },
-    { pos: 0.75, rgb: [249, 115, 22] },
-    { pos: 1.0, rgb: [220, 38, 38] }
-  ];
+  STATE.students.forEach((st) => {
+    if (String(st.grade || '').trim().toLowerCase() === targetGrade) {
+      const teacher = extractClassPrefix(st.classInfo);
+      if (teacher) teacherSet.add(teacher);
+    }
+  });
+  return Array.from(teacherSet).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+}
 
-  for (let i = 0; i < stops.length - 1; i++) {
-    const start = stops[i];
-    const end = stops[i + 1];
-    if (t >= start.pos && t <= end.pos) {
-      const localT = (t - start.pos) / (end.pos - start.pos);
-      const r = Math.round(start.rgb[0] + (end.rgb[0] - start.rgb[0]) * localT);
-      const g = Math.round(start.rgb[1] + (end.rgb[1] - start.rgb[1]) * localT);
-      const b = Math.round(start.rgb[2] + (end.rgb[2] - start.rgb[2]) * localT);
-      return `rgb(${r}, ${g}, ${b})`;
+function countActiveStudentsForTeacher(teacherName) {
+  return STATE.students.filter((st) => {
+    if (st.status !== 'Needed at Valet' && st.status !== 'Needed at Pick Up Door') {
+      return false;
+    }
+    return extractClassPrefix(st.classInfo) === teacherName;
+  }).length;
+}
+
+function renderStartScreen() {
+  const container = document.getElementById('grade-panels-container');
+  container.innerHTML = '';
+
+  GRADE_PANELS.forEach((grade) => {
+    const panel = document.createElement('section');
+    panel.className = `grade-panel grade-panel-${grade}`;
+
+    // Grade Header
+    const header = document.createElement('div');
+    header.className = 'grade-panel-header';
+    const h2 = document.createElement('h2');
+    h2.textContent = grade;
+    header.appendChild(h2);
+
+    // Teacher Buttons List for this Grade Level
+    const teacherList = document.createElement('div');
+    teacherList.className = 'teacher-buttons-list';
+
+    const teachers = getTeachersForGrade(grade);
+    if (teachers.length === 0) {
+      const note = document.createElement('div');
+      note.className = 'no-teachers-note';
+      note.textContent = STATE.students.length === 0 ? 'Loading classes...' : 'No classes listed';
+      teacherList.appendChild(note);
+    } else {
+      teachers.forEach((teacher) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'teacher-btn';
+
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'teacher-btn-name';
+        nameSpan.textContent = teacher;
+        btn.appendChild(nameSpan);
+
+        const activeCount = countActiveStudentsForTeacher(teacher);
+        if (activeCount > 0) {
+          const dot = document.createElement('span');
+          dot.className = 'teacher-active-dot';
+          dot.textContent = activeCount;
+          btn.appendChild(dot);
+        }
+
+        btn.addEventListener('click', () => {
+          const gradeLabel = grade === 'preK' || grade === 'K' ? grade : `Grade ${grade}`;
+          openMonitorView('class', teacher, `${teacher} (${gradeLabel})`);
+        });
+
+        teacherList.appendChild(btn);
+      });
+    }
+
+    // Bottom 'Whole Grade' Button
+    const wholeGradeBtn = document.createElement('button');
+    wholeGradeBtn.type = 'button';
+    wholeGradeBtn.className = `whole-grade-btn whole-grade-${grade}`;
+    wholeGradeBtn.textContent = 'Whole Grade';
+    wholeGradeBtn.addEventListener('click', () => {
+      const gradeLabel = grade === 'preK' || grade === 'K' ? `${grade} — Whole Grade` : `Grade ${grade} — Whole Grade`;
+      openMonitorView('grade', grade, gradeLabel);
+    });
+
+    panel.append(header, teacherList, wholeGradeBtn);
+    container.appendChild(panel);
+  });
+}
+
+function saveLastSelection(filterType, filterValue, displayTitle) {
+  try {
+    localStorage.setItem(
+      CONFIG.STORAGE_KEY,
+      JSON.stringify({ filterType, filterValue, displayTitle })
+    );
+  } catch (e) {}
+}
+
+function loadLastSelection() {
+  try {
+    const raw = localStorage.getItem(CONFIG.STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      (parsed.filterType === 'class' || parsed.filterType === 'grade') &&
+      typeof parsed.filterValue === 'string' &&
+      parsed.filterValue.trim() !== ''
+    ) {
+      return {
+        filterType: parsed.filterType,
+        filterValue: parsed.filterValue,
+        displayTitle: typeof parsed.displayTitle === 'string' ? parsed.displayTitle : parsed.filterValue
+      };
+    }
+  } catch (e) {}
+  return null;
+}
+
+function openMonitorView(filterType, filterValue, displayTitle) {
+  unlockAudioContext();
+  saveLastSelection(filterType, filterValue, displayTitle);
+
+  STATE.view = 'monitor';
+  STATE.filterType = filterType;
+  STATE.filterValue = filterValue;
+  STATE.hasInitializedMonitorTracking = false;
+  STATE.knownVisibleIds.clear();
+  STATE.recentNewIds.clear();
+  STATE.knownActiveBuses.clear();
+  STATE.knownBusStatuses = {};
+  STATE.recentNewBuses.clear();
+
+  document.getElementById('btn-back-start').classList.remove('hidden');
+  document.getElementById('header-title').textContent = 'DISMISSAL';
+
+  const subtitle = document.getElementById('header-subtitle');
+  subtitle.textContent = displayTitle || filterValue;
+  subtitle.classList.remove('hidden');
+
+  document.getElementById('screen-start').classList.add('hidden');
+  document.getElementById('screen-monitor').classList.remove('hidden');
+
+  renderMonitorScreen();
+}
+
+/* ==========================================================================
+   SCREEN 2: THREE-PANEL MONITOR (BUSES, NEEDED AT VALET, NEEDED AT PICK UP DOOR)
+   ========================================================================== */
+function isBusLoadingNow(busName) {
+  const status = String((STATE.busStatuses && STATE.busStatuses[busName]) || '').trim().toLowerCase();
+  return status === 'loading now';
+}
+
+function renderMonitorScreen() {
+  const matchingStudents = STATE.students.filter((st) => {
+    if (STATE.filterType === 'grade') {
+      return String(st.grade || '').trim().toLowerCase() === String(STATE.filterValue).trim().toLowerCase();
+    }
+    if (STATE.filterType === 'class') {
+      return extractClassPrefix(st.classInfo) === STATE.filterValue;
+    }
+    return true;
+  });
+
+  const valetStudents = matchingStudents
+    .filter((st) => st.status === 'Needed at Valet')
+    .sort(compareStudentsByLastThenFirst);
+
+  const pickupStudents = matchingStudents
+    .filter((st) => st.status === 'Needed at Pick Up Door')
+    .sort(compareStudentsByLastThenFirst);
+
+  // Track newly appeared student tiles, newly added buses, and buses switching to 'Loading Now'
+  const currentVisibleIds = new Set();
+  valetStudents.forEach((s) => currentVisibleIds.add(s.rowIndex));
+  pickupStudents.forEach((s) => currentVisibleIds.add(s.rowIndex));
+
+  const currentBusSet = new Set(STATE.activeBuses);
+  const currentBusStatuses = {};
+  STATE.activeBuses.forEach((busStr) => {
+    currentBusStatuses[busStr] = isBusLoadingNow(busStr) ? 'Loading Now' : 'On Deck';
+  });
+
+  const hasLoadedInitialData = STATE.hasLoadedInitialStudents && STATE.hasLoadedInitialBuses;
+
+  if (!hasLoadedInitialData) {
+    // Wait until initial Firebase snapshots complete before seeding tracking sets
+  } else if (!STATE.hasInitializedMonitorTracking) {
+    STATE.knownVisibleIds = currentVisibleIds;
+    STATE.knownActiveBuses = currentBusSet;
+    STATE.knownBusStatuses = currentBusStatuses;
+    STATE.hasInitializedMonitorTracking = true;
+  } else {
+    let shouldChime = false;
+
+    currentVisibleIds.forEach((rowIdx) => {
+      if (!STATE.knownVisibleIds.has(rowIdx)) {
+        shouldChime = true;
+        STATE.recentNewIds.add(rowIdx);
+        setTimeout(() => {
+          STATE.recentNewIds.delete(rowIdx);
+        }, 2000);
+      }
+    });
+
+    currentBusSet.forEach((busStr) => {
+      const isNewBus = !STATE.knownActiveBuses.has(busStr);
+      const justStartedLoading =
+        currentBusStatuses[busStr] === 'Loading Now' &&
+        STATE.knownBusStatuses[busStr] !== 'Loading Now';
+
+      if (isNewBus || justStartedLoading) {
+        shouldChime = true;
+        STATE.recentNewBuses.add(busStr);
+        setTimeout(() => {
+          STATE.recentNewBuses.delete(busStr);
+        }, 2000);
+      }
+    });
+
+    STATE.knownVisibleIds = currentVisibleIds;
+    STATE.knownActiveBuses = currentBusSet;
+    STATE.knownBusStatuses = currentBusStatuses;
+
+    if (shouldChime) {
+      playPleasantNotificationChime();
     }
   }
-  return 'rgb(220, 38, 38)';
+
+  updateBusesPanelWidth();
+  renderCalledBusesPanel();
+
+  document.getElementById('count-valet').textContent = valetStudents.length;
+  document.getElementById('count-pickup').textContent = pickupStudents.length;
+
+  renderStudentTilesPanel('valet-grid', valetStudents, 'No students currently needed at Valet.');
+  renderStudentTilesPanel('pickup-grid', pickupStudents, 'No students currently needed at Pick Up Door.');
 }
 
+function updateBusesPanelWidth() {
+  const panelEl = document.getElementById('panel-buses');
+  const candidateStrings = [...STATE.mruBuses, ...STATE.activeBuses];
+
+  const canvas = updateBusesPanelWidth._canvas || (updateBusesPanelWidth._canvas = document.createElement('canvas'));
+  const ctx = canvas.getContext('2d');
+  ctx.font = '800 16.32px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+
+  let maxTextWidth = 0;
+  candidateStrings.forEach((str) => {
+    const w = ctx.measureText(String(str || '')).width;
+    if (w > maxTextWidth) maxTextWidth = w;
+  });
+
+  const horizontalChrome = 54;
+  const computedPanelWidth = Math.max(160, Math.ceil(maxTextWidth + horizontalChrome));
+  panelEl.style.width = `${computedPanelWidth}px`;
+}
+
+function renderCalledBusesPanel() {
+  const listEl = document.getElementById('buses-list');
+  document.getElementById('count-buses').textContent = STATE.activeBuses.length;
+  listEl.innerHTML = '';
+
+  if (STATE.activeBuses.length === 0) {
+    listEl.innerHTML = '<div class="empty-buses">No buses called yet</div>';
+    return;
+  }
+
+  STATE.activeBuses.forEach((busText) => {
+    const pill = document.createElement('div');
+    const isNewBus = STATE.recentNewBuses.has(busText);
+    const isLoading = isBusLoadingNow(busText);
+
+    pill.className = [
+      'bus-pill',
+      isLoading ? 'bus-loading' : '',
+      isNewBus ? 'bus-new-pulse' : ''
+    ].filter(Boolean).join(' ');
+
+    const nameEl = document.createElement('div');
+    nameEl.className = 'bus-pill-name';
+    nameEl.textContent = busText;
+    pill.appendChild(nameEl);
+
+    if (isLoading) {
+      const statusEl = document.createElement('div');
+      statusEl.className = 'bus-status-badge';
+      statusEl.textContent = 'Loading Now';
+      pill.appendChild(statusEl);
+    }
+
+    listEl.appendChild(pill);
+  });
+}
+
+function renderStudentTilesPanel(gridId, students, emptyMessage) {
+  const gridEl = document.getElementById(gridId);
+  gridEl.innerHTML = '';
+
+  if (students.length === 0) {
+    gridEl.style.gridTemplateColumns = '1fr';
+    gridEl.style.gridAutoRows = 'auto';
+    gridEl.style.overflowY = 'hidden';
+    gridEl.innerHTML = `<div class="empty-panel-state">${emptyMessage}</div>`;
+    return;
+  }
+
+  students.forEach((st) => {
+    const tile = createStudentTileElement(st);
+    gridEl.appendChild(tile);
+  });
+
+  applyDynamicTileSizing(gridEl);
+}
+
+function applyDynamicTileSizing(gridEl) {
+  const count = gridEl.querySelectorAll('.student-tile').length;
+  if (count === 0) return;
+
+  const rect = gridEl.getBoundingClientRect();
+  const availW = Math.max(160, rect.width - CONFIG.TILE_PADDING * 2);
+  const availH = Math.max(160, rect.height - CONFIG.TILE_PADDING * 2);
+  const gap = CONFIG.TILE_GAP;
+  const minSize = CONFIG.TILE_MIN_SIZE;
+  const maxSize = CONFIG.TILE_MAX_SIZE;
+  const ratio = CONFIG.TILE_ASPECT_RATIO;
+
+  const maxPossibleCols = Math.max(1, Math.floor((availW + gap) / (minSize + gap)));
+  let bestCols = 1;
+  let bestSize = 0;
+
+  for (let cols = 1; cols <= maxPossibleCols; cols++) {
+    const rows = Math.ceil(count / cols);
+    const wPerTile = (availW - gap * (cols - 1)) / cols;
+    const hPerTile = (availH - gap * (rows - 1)) / rows;
+    const candidateSize = Math.min(wPerTile, hPerTile / ratio, maxSize);
+
+    if (candidateSize > bestSize) {
+      bestSize = candidateSize;
+      bestCols = cols;
+    }
+  }
+
+  if (bestSize >= minSize) {
+    const tileH = Math.round(bestSize * ratio);
+    gridEl.style.gridTemplateColumns = `repeat(${bestCols}, minmax(0, 1fr))`;
+    gridEl.style.gridAutoRows = `${tileH}px`;
+    gridEl.style.overflowY = 'hidden';
+  } else {
+    const floorCols = maxPossibleCols;
+    const floorTileH = Math.round(minSize * ratio);
+    gridEl.style.gridTemplateColumns = `repeat(${floorCols}, minmax(0, 1fr))`;
+    gridEl.style.gridAutoRows = `${floorTileH}px`;
+    gridEl.style.overflowY = 'auto';
+  }
+}
+
+function createStudentTileElement(student) {
+  const isOnWay = student.location === 'On the Way';
+  const isNew = STATE.recentNewIds.has(student.rowIndex);
+
+  const tile = document.createElement('div');
+  tile.className = [
+    'student-tile',
+    isOnWay ? 'tile-on-way' : '',
+    isNew ? 'tile-new-pulse' : ''
+  ].filter(Boolean).join(' ');
+  tile.dataset.rowIndex = student.rowIndex;
+
+  const topRow = document.createElement('div');
+  topRow.className = 'tile-top';
+
+  const namesCol = document.createElement('div');
+  namesCol.className = 'tile-names';
+
+  const firstEl = document.createElement('span');
+  firstEl.className = 'tile-name-first';
+  firstEl.textContent = student.first;
+
+  const lastEl = document.createElement('span');
+  lastEl.className = 'tile-name-last';
+  lastEl.textContent = student.last;
+
+  namesCol.append(firstEl, lastEl);
+
+  const wholeMins = getWholeElapsedMinutes(student.time);
+  const minBadge = document.createElement('span');
+  minBadge.className = getMinuteBadgeClass(wholeMins);
+  minBadge.dataset.isoTime = student.time || '';
+  minBadge.textContent = `${wholeMins}m`;
+
+  topRow.append(namesCol, minBadge);
+
+  const bottomRow = document.createElement('div');
+  bottomRow.className = 'tile-checkboxes';
+
+  const options = [
+    { value: 'Bus', label: 'Bus', checkedClass: 'checked-bus' },
+    { value: 'Aftercare', label: 'Aftercare', checkedClass: 'checked-aftercare' },
+    { value: 'On the Way', label: 'On the Way', checkedClass: 'checked-onway' },
+    { value: 'Absent', label: 'Absent', checkedClass: 'checked-absent' },
+    { value: 'Safety Patrol', label: 'Safety Patrol', checkedClass: 'checked-safety-patrol' }
+  ];
+
+  options.forEach((opt) => {
+    const isChecked = student.location === opt.value;
+    const label = document.createElement('label');
+    label.className = `loc-option ${isChecked ? opt.checkedClass : ''}`.trim();
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = isChecked;
+
+    cb.addEventListener('change', () => {
+      const nextLocation = cb.checked ? opt.value : '';
+      student.location = nextLocation;
+
+      renderMonitorScreen();
+      sendLocationUpdate(student.rowIndex, nextLocation);
+    });
+
+    const text = document.createElement('span');
+    text.textContent = opt.label;
+
+    label.append(cb, text);
+    bottomRow.appendChild(label);
+  });
+
+  tile.append(topRow, bottomRow);
+  return tile;
+}
+
+/* ==========================================================================
+   WHOLE-MINUTE COUNTER HELPERS
+   ========================================================================== */
 function getTimestampMs(timeInput) {
   if (!timeInput) return 0;
   if (typeof timeInput === 'number') {
     return isFinite(timeInput) && timeInput > 0 ? timeInput : 0;
   }
+
   const str = String(timeInput).trim();
   if (!str || str === '0') return 0;
+
   if (/^\d+$/.test(str)) {
     const num = Number(str);
     return isFinite(num) && num > 0 ? num : 0;
   }
+
   const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(str)
     ? str.replace(' ', 'T')
     : str;
+
   const parsed = Date.parse(normalized);
-  return isNaN(parsed) ? 0 : parsed;
+  if (!isNaN(parsed)) return parsed;
+
+  const match = str.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
+  if (match) {
+    let hours = Number(match[1]);
+    const mins = Number(match[2]);
+    const secs = Number(match[3] || 0);
+    const meridiem = (match[4] || '').toUpperCase();
+    if (meridiem === 'PM' && hours < 12) hours += 12;
+    if (meridiem === 'AM' && hours === 12) hours = 0;
+    const d = new Date();
+    d.setHours(hours, mins, secs, 0);
+    return d.getTime();
+  }
+
+  return 0;
 }
 
-function getElapsedSeconds(timeInput) {
-  const parsed = getTimestampMs(timeInput);
-  if (!parsed) return 0;
-
-  const startDate = new Date(parsed);
-  const year = startDate.getFullYear();
-  const month = startDate.getMonth();
-  const day = startDate.getDate();
-
-  const twoPmMs = new Date(year, month, day, 14, 0, 0, 0).getTime();
-  const scheduleStartMs = parsed < twoPmMs
-    ? new Date(year, month, day, 12, 5, 0, 0).getTime()
-    : new Date(year, month, day, 15, 5, 0, 0).getTime();
-
-  const effectiveStartMs = Math.max(parsed, scheduleStartMs);
-  return Math.max(0, Math.floor((Date.now() - effectiveStartMs) / 1000));
+function getWholeElapsedMinutes(timeInput) {
+  const startMs = getTimestampMs(timeInput);
+  if (!startMs) return 0;
+  const elapsedSec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+  return Math.floor(elapsedSec / 60);
 }
 
-function formatMMSS(totalSeconds) {
-  const mins = Math.floor(totalSeconds / 60);
-  const secs = totalSeconds % 60;
-  return `${mins}:${String(secs).padStart(2, '0')}`;
+function getMinuteBadgeClass(wholeMinutes) {
+  if (wholeMinutes >= 10) return 'tile-minutes min-alert';
+  if (wholeMinutes >= 5) return 'tile-minutes min-warn';
+  return 'tile-minutes';
+}
+
+function updateWholeMinuteBadges() {
+  document.querySelectorAll('.tile-minutes').forEach((badge) => {
+    const mins = getWholeElapsedMinutes(badge.dataset.isoTime);
+    badge.textContent = `${mins}m`;
+    badge.className = getMinuteBadgeClass(mins);
+  });
+}
+
+/* ==========================================================================
+   PLEASANT WEB AUDIO NOTIFICATION CHIME
+   ========================================================================== */
+function unlockAudioContext() {
+  try {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextClass) return;
+    if (!STATE.audioCtx) {
+      STATE.audioCtx = new AudioContextClass();
+    }
+    if (STATE.audioCtx.state === 'suspended') {
+      STATE.audioCtx.resume();
+    }
+  } catch (e) {}
+}
+
+function playPleasantNotificationChime() {
+  if (!STATE.soundEnabled) return;
+  try {
+    unlockAudioContext();
+    const ctx = STATE.audioCtx;
+    if (!ctx) return;
+
+    const now = ctx.currentTime;
+    const notes = [
+      { freq: 659.25, start: 0.0, duration: 0.45, gain: 0.14 },
+      { freq: 880.00, start: 0.14, duration: 0.65, gain: 0.16 }
+    ];
+
+    notes.forEach((n) => {
+      const osc = ctx.createOscillator();
+      const gainNode = ctx.createGain();
+
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(n.freq, now + n.start);
+
+      gainNode.gain.setValueAtTime(0.0001, now + n.start);
+      gainNode.gain.exponentialRampToValueAtTime(n.gain, now + n.start + 0.02);
+      gainNode.gain.exponentialRampToValueAtTime(0.0001, now + n.start + n.duration);
+
+      osc.connect(gainNode);
+      gainNode.connect(ctx.destination);
+
+      osc.start(now + n.start);
+      osc.stop(now + n.start + n.duration + 0.05);
+    });
+  } catch (e) {}
+}
+
+/* ==========================================================================
+   SHARED RENDER & SORTING
+   ========================================================================== */
+function renderAll() {
+  if (STATE.view === 'start') {
+    renderStartScreen();
+  } else {
+    renderMonitorScreen();
+  }
+}
+
+function compareStudentsByLastThenFirst(a, b) {
+  const lastCmp = a.last.localeCompare(b.last, undefined, { sensitivity: 'base' });
+  if (lastCmp !== 0) return lastCmp;
+  return a.first.localeCompare(b.first, undefined, { sensitivity: 'base' });
 }
